@@ -53,6 +53,7 @@ class _RecordingCheckpointManager:
         self.abort_calls = 0
         self.abort_reject_requests: list[bool] = []
         self.sleep_calls = 0
+        self._applied_global_steps: int | None = None
 
     def update_weights(self, global_steps: int):
         self.events.append(f"{self.name}_update")
@@ -1191,3 +1192,75 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
     trainer._wait_for_sampleable = lambda *args: pytest.fail("cached replay must not wait for live groups")
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+def test_aux_config_normalization_and_gc_watermark(monkeypatch):
+    import json
+    import sys
+    import types
+    from urllib.parse import quote
+
+    from omegaconf import OmegaConf
+
+    from verl.trainer.main_ppo import normalize_aux_output_config
+    from verl.trainer.ppo.v1 import trainer_base
+
+    def make_cfg(invalidation, vllm_kwargs):
+        return OmegaConf.create(
+            {
+                "actor_rollout_ref": {
+                    "rollout": {
+                        "name": "vllm",
+                        "enable_rollout_routing_replay": True,
+                        "enable_prefix_caching": True,
+                        "external_kv_cache_invalidation": invalidation,
+                        "engine_kwargs": {"vllm": vllm_kwargs},
+                    }
+                },
+                "transfer_queue": {},
+            }
+        )
+
+    assert normalize_aux_output_config(make_cfg("reset", {"aux_output_config": {"compact_layers": True}})) is None
+    with pytest.raises(ValueError, match="salt"):
+        normalize_aux_output_config(make_cfg("reset", {"aux_output_config": {"object_store": "mooncake"}}))
+
+    obj_cfg = make_cfg("salt", {"aux-output-config": {"object_store": "mooncake"}})
+    info = normalize_aux_output_config(obj_cfg)
+    assert info is not None and obj_cfg.transfer_queue.aux_object_store.object_store == "mooncake"
+    parsed_aux = json.loads(obj_cfg.actor_rollout_ref.rollout.engine_kwargs.vllm.aux_output_config)
+    assert parsed_aux["object_key_prefix"] == info["root"]
+
+    # Pre-dispatching step 8 while standalone is still at v6 holds the watermark at v6 until step 8 drains.
+    trainer = _trainer(global_steps=7, total_training_steps=10)
+    del trainer._get_sampleable_count
+    trainer.streaming_dataloader = SimpleNamespace(
+        count_sampleable=SimpleNamespace(remote=trainer.sample_source.count_sampleable)
+    )
+    trainer.trainer_mode = "separate_async"
+    trainer.current_mode = HybridEngineMode.TRAINER
+    trainer.standalone_checkpoint_manager._applied_global_steps = 6
+    trainer._aux_gc_config = ("shared-root", "ns1")
+    trainer._aux_dispatch_floor = {7: 6}
+    trainer._aux_v_cleaned = 5
+
+    assert trainer._get_sampleable_count(8) == 0
+    trainer.standalone_checkpoint_manager._applied_global_steps = 7
+
+    fake_mod = types.ModuleType("vllm.distributed.aux_output_connector.object_store")
+    fake_mod.aux_salt_prefix = lambda root, salt: f"{root}/{quote(salt, safe='')}/"
+    for mod_name in ("vllm", "vllm.distributed", "vllm.distributed.aux_output_connector"):
+        monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
+    monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", fake_mod)
+
+    reclaimed: list[list[str]] = []
+    trainer.actor_rollout_wg = SimpleNamespace(execute_func_rank_zero=lambda fn, p: reclaimed.append(list(p)))
+
+    inflight = {"train": {"p8": {"is_prompt": True, "status": "running", "global_steps": 8}}}
+    monkeypatch.setattr(trainer_base.tq, "kv_list", lambda _pid=None: inflight)
+    trainer._maybe_reclaim_aux_objects()
+    assert reclaimed == []
+
+    monkeypatch.setattr(trainer_base.tq, "kv_list", lambda _pid=None: {"train": {}})
+    trainer._maybe_reclaim_aux_objects()
+    assert reclaimed == [["shared-root/ns1%3A6/"]]

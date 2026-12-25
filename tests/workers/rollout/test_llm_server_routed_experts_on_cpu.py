@@ -134,20 +134,26 @@ async def test_async_client_sets_global_steps_bounds_for_empty_completed_respons
 async def test_resume_appends_only_newly_generated_routing(monkeypatch, backend):
     """Two resumes: each attempt re-sends the accumulated prompt and returns routing for
     prompt + response, so only the tail matching the fresh tokens may be appended."""
+    d1, d2 = "verl-ns/ns%3A1/", "verl-ns/ns%3A2/"
+    h0, h1, h2 = "aa" * 32, "bb" * 32, "cc" * 32
+    use_aux = backend == "vllm"
     segments = [
         TokenOutput(
             token_ids=[101, 102],
             routed_experts=_routing([10, 11, 12, 13, 14], backend),
+            aux_objects=[(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5)] if use_aux else None,
             stop_reason="aborted",
         ),
         TokenOutput(
             token_ids=[103],
             routed_experts=_routing([20, 21, 22, 23, 24, 25], backend),
+            aux_objects=[(d2 + h1, 0, 6)] if use_aux else None,
             stop_reason="aborted",
         ),
         TokenOutput(
             token_ids=[104, 105],
             routed_experts=_routing([30, 31, 32, 33, 34, 35, 36, 37], backend),
+            aux_objects=[(d2 + h2, 0, 8)] if use_aux else None,
             stop_reason="completed",
         ),
     ]
@@ -164,6 +170,24 @@ async def test_resume_appends_only_newly_generated_routing(monkeypatch, backend)
     # First attempt contributes all 5 of its rows; later attempts only their generated tail.
     assert _markers(output.routed_experts) == [10, 11, 12, 13, 14, 25, 36, 37]
     assert output.routed_experts.shape == (8, LAYERS, TOPK)
+    if use_aux:
+        import transfer_queue as tq
+
+        from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
+        from verl.workers.rollout.replica import clip_aux_spans
+
+        assert output.aux_objects == [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5), (d2 + h1, 5, 6), (d2 + h2, 6, 8)]
+        expected_clipped = [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5), (d2 + h1, 5, 6)]
+        assert clip_aux_spans(output.aux_objects, 6) == expected_clipped
+        if hasattr(tq, "AuxRef"):
+            as_dict = AgentLoopOutput(
+                prompt_ids=[1, 2, 3],
+                response_ids=[101, 102, 103],
+                response_mask=[1, 1, 1],
+                aux_objects=output.aux_objects,
+                metrics=AgentLoopMetrics(),
+            ).as_dict()
+            assert as_dict["__aux__"].to_spans() == expected_clipped
 
 
 @pytest.mark.asyncio

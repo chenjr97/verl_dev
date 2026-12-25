@@ -169,6 +169,7 @@ class _DummyWorker:
     distillation_enabled = False
 
     def __init__(self, topk_log_probs: int):
+        self.config = OmegaConf.create({"transfer_queue": {}})
         self.rollout_config = OmegaConf.create({"topk_log_probs": topk_log_probs})
         self.processor = None
         self.reward_loop_worker_handles = None
@@ -214,6 +215,11 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
     assert ids[0].tolist() == [0, 1] and ids[4].tolist() == [0, 1]
     assert "response_topk_ids" not in fields["extra_fields"][0]
     assert fields["rollout_support_complete"][0].tolist() == [True, True, False, False, True]
+
+    aux_worker = _DummyWorker(topk_log_probs=2)
+    aux_worker.config = OmegaConf.create({"transfer_queue": {"aux_object_store": {"object_store": "mooncake"}}})
+    with pytest.raises(AssertionError, match="__aux__"):
+        await _postprocess(monkeypatch, aux_worker, output, validate=False)
 
 
 @pytest.mark.asyncio

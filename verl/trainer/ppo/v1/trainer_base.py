@@ -132,6 +132,49 @@ def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | N
     )
 
 
+def _resolve_aux_gc_config(config: DictConfig) -> tuple[str, str] | None:
+    if OmegaConf.select(config, "transfer_queue.aux_object_store") is None:
+        return None
+    rollout = config.actor_rollout_ref.rollout
+    aux_cfg = json.loads(rollout.engine_kwargs.vllm.aux_output_config)
+    return aux_cfg["object_key_prefix"], rollout.prefix_cache_namespace
+
+
+def aux_watermark(items, v_engine: int | None, dispatch_floor) -> int | None:
+    """Compute the lowest weight version still protected by live engines, in-flight prompts, or alive trajectories."""
+    if v_engine is None:
+        return None
+    v_inflight = v_tq_alive = math.inf
+    for tag in items.values():
+        if tq_schema.is_session_tag(tag):
+            continue
+        prompt = tq_schema.is_prompt_tag(tag)
+        if prompt and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES:
+            continue
+        floor = dispatch_floor.get(tag.get("global_steps"))
+        if floor is None:
+            return None
+        if prompt:
+            v_inflight = min(v_inflight, floor)
+        else:
+            v_tq_alive = min(v_tq_alive, floor)
+    return min(v_engine, v_inflight, v_tq_alive)
+
+
+def reclaim_aux_prefixes(prefixes: list[str]) -> None:
+    """Remove retired auxiliary-output prefixes from the configured external object store on rank 0."""
+    import transfer_queue as tq
+
+    from verl.utils.misc import transferqueue_utils as bridge
+
+    if not bridge.TQ_INITIALIZED:
+        tq.init()
+        bridge.TQ_INITIALIZED = True
+    store = tq.get_client().get_aux_store()
+    for prefix in prefixes:
+        store.remove_prefix(prefix)
+
+
 class PPOTrainer(ABC):
     """Base class for PPO trainer.
 
@@ -169,6 +212,47 @@ class PPOTrainer(ABC):
         )
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
+        self._aux_gc_config = _resolve_aux_gc_config(self.config)
+        self._aux_dispatch_floor: dict[int, int | None] = {}
+        self._aux_v_cleaned: int | None = None
+
+    _aux_gc_config: tuple[str, str] | None = None
+
+    def _aux_v_engine(self) -> int | None:
+        return self.checkpoint_manager._applied_global_steps if self.checkpoint_manager is not None else None
+
+    def _can_reclaim_aux_objects(self) -> bool:
+        if self.trainer_mode != "sync" or self.config.actor_rollout_ref.rollout.free_cache_engine:
+            return True
+        return self.checkpoint_manager is not None and self.checkpoint_manager.backend not in ("naive", "vllm_ipc")
+
+    def _record_aux_dispatch_floor(self, step: int) -> None:
+        if self._aux_gc_config is None:
+            return
+        v_engine = self._aux_v_engine()
+        if v_engine is not None and self._aux_v_cleaned is None:
+            self._aux_v_cleaned = v_engine - 1
+        self._aux_dispatch_floor.setdefault(step, v_engine)
+
+    def _maybe_reclaim_aux_objects(self) -> None:
+        if self._aux_gc_config is None or not self._can_reclaim_aux_objects():
+            return
+        v_engine = self._aux_v_engine()
+        if v_engine is None:
+            return
+        if self._aux_v_cleaned is None:
+            self._aux_v_cleaned = v_engine - 1
+        items = (tq.kv_list("train") or {}).get("train", {})
+        watermark = aux_watermark(items, v_engine, self._aux_dispatch_floor)
+        if watermark is None or watermark <= self._aux_v_cleaned + 1:
+            return
+
+        from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
+
+        root, ns = self._aux_gc_config
+        prefixes = [aux_salt_prefix(root, f"{ns}:{v}") for v in range(self._aux_v_cleaned + 1, watermark)]
+        self.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, prefixes)
+        self._aux_v_cleaned = watermark - 1
 
     def _resolve_filter_groups_metric(self) -> str | None:
         """Resolve DAPO's group metric and verify that rollout computes it before sampling."""
@@ -548,6 +632,7 @@ class PPOTrainer(ABC):
         # we start from step 1
         self.global_steps += 1
         SkipManager.set_step(self.global_steps)
+        self._record_aux_dispatch_floor(self.global_steps)
         resume_metrics = ray.get(
             self.streaming_dataloader.load_checkpoint.remote(
                 self._resume_checkpoint_dir,
@@ -579,6 +664,7 @@ class PPOTrainer(ABC):
 
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
+                self._record_aux_dispatch_floor(self.global_steps)
                 self.on_step_begin()
 
                 self._start_profiling()
@@ -610,6 +696,7 @@ class PPOTrainer(ABC):
                     # and rank/step selection active until the update has completed.
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
+                    self._maybe_reclaim_aux_objects()
                 finally:
                     self._stop_profiling()
 

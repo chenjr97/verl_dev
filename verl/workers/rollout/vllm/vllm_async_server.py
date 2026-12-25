@@ -904,8 +904,10 @@ class vLLMHttpServer:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 
         routed_experts = None
+        aux_objects = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+            aux_objects = getattr(final_res.outputs[0], "aux_objects", None)
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -943,6 +945,7 @@ class vLLMHttpServer:
             token_ids=token_ids,
             log_probs=log_probs,
             routed_experts=routed_experts,
+            aux_objects=aux_objects,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
             extra_fields=extra_fields,

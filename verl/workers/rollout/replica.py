@@ -75,6 +75,34 @@ async def finish_replicas_after_drain(replicas, finish_method: str) -> None:
     await asyncio.gather(*[getattr(replica, finish_method)() for replica in replicas])
 
 
+Span = tuple[str, int, int]
+
+
+def clip_aux_spans(spans: list[Span] | None, end: int) -> list[Span] | None:
+    if spans is None:
+        return None
+    out: list[Span] = []
+    for key, lo, hi in spans:
+        if lo >= end:
+            break
+        out.append((key, lo, min(hi, end)))
+    return out
+
+
+def stitch_aux_spans(previous: list[Span] | None, incoming: list[Span] | None) -> list[Span] | None:
+    if not incoming:
+        return previous
+    if not previous:
+        return list(incoming)
+
+    covered = previous[-1][2]
+    result = list(previous)
+    for key, lo, hi in incoming:
+        if hi > covered:
+            result.append((key, max(lo, covered), hi))
+    return result
+
+
 class TokenOutput(BaseModel):
     token_ids: list[int]
     """response token ids"""
@@ -82,6 +110,8 @@ class TokenOutput(BaseModel):
     """logprobs of response token ids"""
     routed_experts: Optional[Any] = None
     """routed experts of response token ids"""
+    aux_objects: Optional[list[Span]] = None
+    """auxiliary object-store spans for routed experts"""
     stop_reason: Optional[str] = None
     """stop reason: 'completed', 'length', 'aborted', or None for unknown"""
     num_preempted: Optional[int] = None

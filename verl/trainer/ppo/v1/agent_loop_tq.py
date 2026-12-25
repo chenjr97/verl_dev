@@ -271,6 +271,11 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 }
             )
 
+        if self.config.transfer_queue.get("aux_object_store") is not None:
+            assert all("__aux__" in field for field in fields), (
+                f"Missing auxiliary routing '__aux__' in session {uid}_{session_id}"
+            )
+
         await tq.async_kv_batch_put(
             keys=keys,
             fields=list_of_dict_to_tensordict(fields),

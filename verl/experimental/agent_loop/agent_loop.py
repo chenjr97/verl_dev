@@ -99,6 +99,8 @@ class AgentLoopOutput(BaseModel):
     """Log probabilities for the response tokens."""
     routed_experts: Optional[Any] = None
     """Routed experts for the total tokens."""
+    aux_objects: Optional[list[tuple[str, int, int]]] = None
+    """Auxiliary object-store spans for routed experts."""
     multi_modal_data: Optional[dict[str, Any]] = None
     """Multi-modal data for multi-modal tools."""
     reward_score: Optional[float] = None
@@ -140,6 +142,16 @@ class AgentLoopOutput(BaseModel):
             num_rows = min(routed_experts.size(0), total_length)
             aligned[:num_rows] = routed_experts[:num_rows]
             output["routed_experts"] = aligned
+
+        aux_objects = output.pop("aux_objects", None)
+        if aux_objects:
+            import transfer_queue as tq
+
+            from verl.workers.rollout.replica import clip_aux_spans
+
+            total_length = output["prompts"].size(0) + output["responses"].size(0)
+            spans = clip_aux_spans(aux_objects, total_length)
+            output["__aux__"] = tq.AuxRef.from_spans(spans, seq_len=total_length)
 
         # rm_scores: reward score for each token
         reward_score = output.pop("reward_score", None)

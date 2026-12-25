@@ -11,15 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import logging
 import os
+import uuid
+from collections.abc import Mapping
 from contextlib import ExitStack
 from pprint import pprint
 
 import hydra
 import ray
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.plugin.platform import get_platform
@@ -115,6 +118,66 @@ def run_ppo(config, task_runner_class) -> None:
 STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S = float(os.getenv("VERL_STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S", "30"))
 
 
+def normalize_aux_output_config(config: DictConfig) -> dict[str, str] | None:
+    """Normalize and validate vLLM object-store AuxOutput config once at job startup."""
+    vllm_kwargs = OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm")
+    if not vllm_kwargs:
+        return None
+
+    underscore = vllm_kwargs.get("aux_output_config")
+    hyphen = vllm_kwargs.get("aux-output-config")
+    if underscore is not None and hyphen is not None:
+        raise ValueError(
+            "Specify only one of actor_rollout_ref.rollout.engine_kwargs.vllm.aux_output_config or aux-output-config"
+        )
+    raw = underscore if underscore is not None else hyphen
+    if raw is None:
+        return None
+
+    parsed = OmegaConf.to_container(raw, resolve=True) if isinstance(raw, DictConfig) else raw
+    if isinstance(parsed, str):
+        parsed = json.loads(parsed)
+    if not isinstance(parsed, Mapping):
+        raise TypeError(f"aux_output_config must be a mapping or JSON object string, got {type(raw).__name__}")
+
+    aux_cfg = dict(parsed)
+    # Keep native inline vLLM AuxOutput configs (e.g. compact_layers only) untouched.
+    if not any(aux_cfg.get(k) is not None for k in ("object_store", "object_store_extra_config", "object_key_prefix")):
+        return None
+
+    rollout = config.actor_rollout_ref.rollout
+    if (
+        rollout.name != "vllm"
+        or not rollout.enable_rollout_routing_replay
+        or not rollout.enable_prefix_caching
+        or rollout.external_kv_cache_invalidation != "salt"
+    ):
+        raise ValueError(
+            "AuxOutput object-store mode requires rollout.name='vllm', "
+            "enable_rollout_routing_replay=True, enable_prefix_caching=True, "
+            "and external_kv_cache_invalidation='salt'"
+        )
+
+    ns = rollout.get("prefix_cache_namespace") or uuid.uuid4().hex
+    prefix = aux_cfg.get("object_key_prefix")
+    if prefix is None:
+        prefix = f"verl-{ns}"
+        aux_cfg["object_key_prefix"] = prefix
+    aux_cfg.setdefault("enable_return_routed_experts", True)
+
+    with open_dict(rollout):
+        rollout.prefix_cache_namespace = ns
+    with open_dict(vllm_kwargs):
+        vllm_kwargs.pop("aux-output-config", None)
+        vllm_kwargs.aux_output_config = json.dumps(aux_cfg)
+    with open_dict(config.transfer_queue):
+        config.transfer_queue.aux_object_store = {
+            "object_store": aux_cfg.get("object_store") or "mooncake",
+            "extra_config": dict(aux_cfg.get("object_store_extra_config") or {}),
+        }
+    return {"namespace": ns, "root": prefix}
+
+
 @ray.remote
 class TaskRunnerV1:
     """V1 TaskRunner for PPO training."""
@@ -163,6 +226,45 @@ class TaskRunnerV1:
         finally:
             ray.kill(self.streaming_dataloader)
 
+    def _cleanup_aux_objects(self, aux_info: dict[str, str]):
+        trainer = self.trainer
+        if trainer is None:
+            return
+        actor_wg = getattr(trainer, "actor_rollout_wg", None)
+        if actor_wg is None:
+            return
+
+        from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
+
+        from verl.trainer.ppo.v1.trainer_base import reclaim_aux_prefixes
+
+        run_prefix = aux_salt_prefix(aux_info["root"], f"{aux_info['namespace']}:").removesuffix("/")
+        managers = [
+            cm
+            for cm in (
+                getattr(trainer, "standalone_checkpoint_manager", None),
+                getattr(trainer, "checkpoint_manager", None),
+            )
+            if cm is not None
+        ]
+        try:
+            for cm in managers:
+                cm.wait_for_weight_update()
+            llm_mgr = getattr(trainer, "llm_server_manager", None)
+            if llm_mgr is not None:
+                servers = ray.get(llm_mgr.get_all_servers.remote())
+                if servers:
+                    ray.get(llm_mgr.remove_servers.remote(servers))
+            for cm in managers:
+                cm.abort_replicas(reject_request=True)
+            actor_wg.execute_func_rank_zero(reclaim_aux_prefixes, [run_prefix])
+        except Exception:
+            logger.warning(
+                "Failed to drain or reclaim remaining aux objects under prefix %r during shutdown",
+                run_prefix,
+                exc_info=True,
+            )
+
     def run(self, config: DictConfig):
         """Run the PPO training process."""
         configure_verl_logging()
@@ -176,6 +278,7 @@ class TaskRunnerV1:
         config.transfer_queue.enable = True
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
+        aux_info = normalize_aux_output_config(config)
         self.config = config
 
         # initialize transfer queue
@@ -189,6 +292,8 @@ class TaskRunnerV1:
 
         with ExitStack() as stack:
             stack.callback(tq.close)
+            if aux_info is not None:
+                stack.callback(self._cleanup_aux_objects, aux_info)
             stack.callback(self._shutdown_streaming_dataloader)
             stack.callback(_finish_tracking)
 

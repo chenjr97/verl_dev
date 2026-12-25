@@ -743,7 +743,9 @@ class CheckpointEngineManager:
         # No global_steps check here: the only caller without one wakes replicas back up on unchanged
         # weights, so the current salt still matches what the external KV store holds.
         if self.backend == "naive":
-            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+            results = await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+            if results and global_steps is not None:
+                self._applied_global_steps = global_steps
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
@@ -807,6 +809,8 @@ class CheckpointEngineManager:
         else:
             await self.resume_kv_cache_replicas()
             await self.resume_generation_replicas()
+        if global_steps is not None:
+            self._applied_global_steps = global_steps
         return self._merge_sync_metrics(results)
 
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
@@ -870,7 +874,8 @@ class CheckpointEngineManager:
         rollout_committed = rollout.update_weights(global_steps=global_steps)
         results = await asyncio.gather(*trainer_published, *rollout_committed)
         self._weights_dirty = False
-        self._applied_global_steps = global_steps
+        if global_steps is not None:
+            self._applied_global_steps = global_steps
 
         await asyncio.gather(
             *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),

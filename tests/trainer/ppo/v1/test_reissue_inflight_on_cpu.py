@@ -277,6 +277,15 @@ def test_save_load_then_reissue_only_inflight(tq_init, partition_id, tmp_path):
         submitted_uids = {uid for batch in stub.agent_loop_manager.batches for uid in batch["uid"]}
         assert submitted_uids == {pending}
         assert int(stub.agent_loop_manager.batches[0]["global_steps"]) == 5
+
+        # Retained '__aux__' trajectories are rejected on recovery, whereas unfinished ones are discarded.
+        tq.kv_put(
+            key=f"{pending}_0_0", partition_id=partition_id, fields={"__aux__": torch.zeros(1)}, tag={"seq_len": 5}
+        )
+        StreamingDataloaderAsync._check_unrecoverable_aux_trajectories(partition_id=partition_id)
+        tq.kv_put(key=f"{finished}_0_0", partition_id=partition_id, fields={"__aux__": torch.zeros(1)})
+        with pytest.raises(RuntimeError, match="__aux__"):
+            StreamingDataloaderAsync._check_unrecoverable_aux_trajectories(partition_id=partition_id)
     finally:
         _clear_partition(partition_id)
 

@@ -42,6 +42,7 @@ from verl.workers.rollout.replica import (
     collect_rollout_pool_targets,
     finish_replicas_after_drain,
     get_rollout_replica_class,
+    stitch_aux_spans,
 )
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
 
@@ -392,6 +393,8 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                     final_output.routed_experts = np.concatenate(
                         [final_output.routed_experts, output.routed_experts[-len(output.token_ids) :]]
                     )
+            if output.aux_objects and len(output.token_ids) > 0:
+                final_output.aux_objects = stitch_aux_spans(final_output.aux_objects, output.aux_objects)
             if output.num_preempted is not None:
                 final_output.num_preempted += output.num_preempted
             # sampler top-k heads for score centering, one row per newly generated token
