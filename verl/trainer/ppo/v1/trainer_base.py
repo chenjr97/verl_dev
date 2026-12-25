@@ -132,33 +132,21 @@ def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | N
     )
 
 
-def _resolve_aux_gc_config(config: DictConfig) -> tuple[str, str] | None:
-    if OmegaConf.select(config, "transfer_queue.aux_object_store") is None:
-        return None
-    rollout = config.actor_rollout_ref.rollout
-    aux_cfg = json.loads(rollout.engine_kwargs.vllm.aux_output_config)
-    return aux_cfg["object_key_prefix"], rollout.prefix_cache_namespace
-
-
 def aux_watermark(items, v_engine: int | None, dispatch_floor) -> int | None:
     """Compute the lowest weight version still protected by live engines, in-flight prompts, or alive trajectories."""
     if v_engine is None:
         return None
-    v_inflight = v_tq_alive = math.inf
+    watermark = v_engine
     for tag in items.values():
         if tq_schema.is_session_tag(tag):
             continue
-        prompt = tq_schema.is_prompt_tag(tag)
-        if prompt and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES:
+        if tq_schema.is_prompt_tag(tag) and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES:
             continue
         floor = dispatch_floor.get(tag.get("global_steps"))
         if floor is None:
             return None
-        if prompt:
-            v_inflight = min(v_inflight, floor)
-        else:
-            v_tq_alive = min(v_tq_alive, floor)
-    return min(v_engine, v_inflight, v_tq_alive)
+        watermark = min(watermark, floor)
+    return watermark
 
 
 def reclaim_aux_prefixes(prefixes: list[str]) -> None:
@@ -212,36 +200,28 @@ class PPOTrainer(ABC):
         )
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
-        self._aux_gc_config = _resolve_aux_gc_config(self.config)
+        aux = OmegaConf.select(self.config, "transfer_queue.aux_object_store")
+        self._aux_gc_config = (aux.object_key_prefix, aux.namespace) if aux is not None else None
         self._aux_dispatch_floor: dict[int, int | None] = {}
-        self._aux_v_cleaned: int | None = None
+        self._aux_v_cleaned: int = -1
 
     _aux_gc_config: tuple[str, str] | None = None
 
     def _aux_v_engine(self) -> int | None:
         return self.checkpoint_manager._applied_global_steps if self.checkpoint_manager is not None else None
 
-    def _can_reclaim_aux_objects(self) -> bool:
-        if self.trainer_mode != "sync" or self.config.actor_rollout_ref.rollout.free_cache_engine:
-            return True
-        return self.checkpoint_manager is not None and self.checkpoint_manager.backend not in ("naive", "vllm_ipc")
-
     def _record_aux_dispatch_floor(self, step: int) -> None:
-        if self._aux_gc_config is None:
-            return
-        v_engine = self._aux_v_engine()
-        if v_engine is not None and self._aux_v_cleaned is None:
-            self._aux_v_cleaned = v_engine - 1
-        self._aux_dispatch_floor.setdefault(step, v_engine)
+        if self._aux_gc_config is not None:
+            self._aux_dispatch_floor.setdefault(step, self._aux_v_engine())
 
     def _maybe_reclaim_aux_objects(self) -> None:
-        if self._aux_gc_config is None or not self._can_reclaim_aux_objects():
+        if self._aux_gc_config is None or (
+            self.trainer_mode == "sync" and not self.config.actor_rollout_ref.rollout.free_cache_engine
+        ):
             return
         v_engine = self._aux_v_engine()
         if v_engine is None:
             return
-        if self._aux_v_cleaned is None:
-            self._aux_v_cleaned = v_engine - 1
         items = (tq.kv_list("train") or {}).get("train", {})
         watermark = aux_watermark(items, v_engine, self._aux_dispatch_floor)
         if watermark is None or watermark <= self._aux_v_cleaned + 1:
@@ -253,6 +233,35 @@ class PPOTrainer(ABC):
         prefixes = [aux_salt_prefix(root, f"{ns}:{v}") for v in range(self._aux_v_cleaned + 1, watermark)]
         self.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, prefixes)
         self._aux_v_cleaned = watermark - 1
+
+    def cleanup_aux_objects(self) -> None:
+        """Drain rollout servers and reclaim all remaining job-scoped auxiliary objects on shutdown."""
+        if self._aux_gc_config is None or getattr(self, "actor_rollout_wg", None) is None:
+            return
+        from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
+
+        root, ns = self._aux_gc_config
+        run_prefix = aux_salt_prefix(root, f"{ns}:").removesuffix("/")
+        managers = [
+            cm
+            for cm in (getattr(self, "standalone_checkpoint_manager", None), getattr(self, "checkpoint_manager", None))
+            if cm is not None
+        ]
+        try:
+            for cm in managers:
+                cm.wait_for_weight_update()
+            if (llm_mgr := getattr(self, "llm_server_manager", None)) is not None:
+                if servers := ray.get(llm_mgr.get_all_servers.remote()):
+                    ray.get(llm_mgr.remove_servers.remote(servers))
+            for cm in managers:
+                cm.abort_replicas(reject_request=True)
+            self.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, [run_prefix])
+        except Exception:
+            logger.warning(
+                "Failed to drain or reclaim remaining aux objects under prefix %r during shutdown",
+                run_prefix,
+                exc_info=True,
+            )
 
     def _resolve_filter_groups_metric(self) -> str | None:
         """Resolve DAPO's group metric and verify that rollout computes it before sampling."""
@@ -1149,6 +1158,7 @@ class PPOTrainer(ABC):
 
         # set global step
         self.global_steps = int(global_step_folder.split("global_step_")[-1])
+        self._aux_v_cleaned = self.global_steps - 1
         logger.info(f"Resuming from {global_step_folder}, setting global step to {self.global_steps}")
 
         # 2. load actor checkpoint

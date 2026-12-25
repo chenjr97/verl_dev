@@ -60,6 +60,9 @@ class _RecordingCheckpointManager:
         self.update_calls.append(global_steps)
         return {}
 
+    def wait_for_weight_update(self):
+        self.events.append(f"{self.name}_wait")
+
     def resume_generation_replicas(self):
         self.events.append(f"{self.name}_resume")
         self.resume_calls += 1
@@ -1221,15 +1224,20 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
             }
         )
 
-    assert normalize_aux_output_config(make_cfg("reset", {"aux_output_config": {"compact_layers": True}})) is None
+    inline_cfg = make_cfg("reset", {"aux_output_config": {"compact_layers": True}})
+    inline_cfg.transfer_queue.aux_object_store = {"object_store": "mooncake"}
+    assert not normalize_aux_output_config(inline_cfg)
+    assert inline_cfg.transfer_queue.get("aux_object_store") is None
     with pytest.raises(ValueError, match="salt"):
         normalize_aux_output_config(make_cfg("reset", {"aux_output_config": {"object_store": "mooncake"}}))
 
     obj_cfg = make_cfg("salt", {"aux-output-config": {"object_store": "mooncake"}})
-    info = normalize_aux_output_config(obj_cfg)
-    assert info is not None and obj_cfg.transfer_queue.aux_object_store.object_store == "mooncake"
+    assert normalize_aux_output_config(obj_cfg)
+    aux_store = obj_cfg.transfer_queue.aux_object_store
+    assert aux_store.object_store == "mooncake"
     parsed_aux = json.loads(obj_cfg.actor_rollout_ref.rollout.engine_kwargs.vllm.aux_output_config)
-    assert parsed_aux["object_key_prefix"] == info["root"]
+    assert parsed_aux["object_key_prefix"] == aux_store.object_key_prefix
+    assert obj_cfg.actor_rollout_ref.rollout.prefix_cache_namespace == aux_store.namespace
 
     # Pre-dispatching step 8 while standalone is still at v6 holds the watermark at v6 until step 8 drains.
     trainer = _trainer(global_steps=7, total_training_steps=10)
@@ -1253,14 +1261,30 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
         monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
     monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", fake_mod)
 
-    reclaimed: list[list[str]] = []
-    trainer.actor_rollout_wg = SimpleNamespace(execute_func_rank_zero=lambda fn, p: reclaimed.append(list(p)))
+    trainer.actor_rollout_wg = SimpleNamespace(
+        execute_func_rank_zero=lambda fn, prefixes: trainer.events.extend(prefixes)
+    )
 
     inflight = {"train": {"p8": {"is_prompt": True, "status": "running", "global_steps": 8}}}
     monkeypatch.setattr(trainer_base.tq, "kv_list", lambda _pid=None: inflight)
     trainer._maybe_reclaim_aux_objects()
-    assert reclaimed == []
+    assert trainer.events == []
 
     monkeypatch.setattr(trainer_base.tq, "kv_list", lambda _pid=None: {"train": {}})
     trainer._maybe_reclaim_aux_objects()
-    assert reclaimed == [["shared-root/ns1%3A6/"]]
+    assert trainer.events == ["shared-root/ns1%3A6/"]
+
+    trainer.events.clear()
+    trainer.llm_server_manager = SimpleNamespace(
+        get_all_servers=SimpleNamespace(remote=lambda: ["s0"]),
+        remove_servers=SimpleNamespace(remote=lambda servers: trainer.events.append("remove")),
+    )
+    trainer.cleanup_aux_objects()
+    assert trainer.events == [
+        "standalone_wait",
+        "hybrid_wait",
+        "remove",
+        "standalone_abort",
+        "hybrid_abort",
+        "shared-root/ns1%3A",
+    ]

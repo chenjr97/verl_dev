@@ -1207,32 +1207,22 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def _check_unrecoverable_aux_trajectories(partition_id: str = "train", checkpoint_path: str | None = None) -> None:
         """Fail fast when a loaded snapshot retains trajectories backed by external '__aux__' objects."""
         items = (tq.kv_list(partition_id) or {}).get(partition_id, {})
-        if not items:
-            return
-
-        finished_prompt_uids: set[str] = set()
-        inflight_prompt_uids: set[str] = set()
-        finished_sessions: dict[str, set[int]] = defaultdict(set)
-        for key, tag in items.items():
-            if tq_schema.is_prompt_tag(tag):
-                status = tag.get("status")
-                if status == tq_schema.PROMPT_FINISHED:
-                    finished_prompt_uids.add(key)
-                elif status in tq_schema.PROMPT_INFLIGHT_STATUSES:
-                    inflight_prompt_uids.add(key)
-            elif tq_schema.is_session_tag(tag) and tag.get("status") == tq_schema.SESSION_FINISHED:
-                finished_sessions[tq_schema.uid_of(key)].add(int(key.rsplit("_", 1)[1]))
-
         retained_keys: list[str] = []
         for key, tag in items.items():
             if tq_schema.is_prompt_tag(tag) or tq_schema.is_session_tag(tag):
                 continue
-            parsed = tq_schema.parse_trajectory_key(key)
-            if parsed is None:
+            if (parsed := tq_schema.parse_trajectory_key(key)) is None:
                 continue
             uid, session_id, _ = parsed
-            if uid in finished_prompt_uids or (
-                uid in inflight_prompt_uids and session_id in finished_sessions.get(uid, ())
+            prompt_tag = items.get(uid, {})
+            if not tq_schema.is_prompt_tag(prompt_tag):
+                continue
+            status = prompt_tag.get("status")
+            session_tag = items.get(tq_schema.session_key(uid, session_id), {})
+            if status == tq_schema.PROMPT_FINISHED or (
+                status in tq_schema.PROMPT_INFLIGHT_STATUSES
+                and tq_schema.is_session_tag(session_tag)
+                and session_tag.get("status") == tq_schema.SESSION_FINISHED
             ):
                 retained_keys.append(key)
 
