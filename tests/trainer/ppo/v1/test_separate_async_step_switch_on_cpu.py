@@ -1311,15 +1311,36 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
     assert trainer.events == [f"verl-{ns}/{ns}%3A6/", f"verl-opd-default-{ns}/{ns}%3A6/"]
 
     trainer.events.clear()
+    student_srv = SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: trainer.events.append("s_flush")))
+    teacher_srv = SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: trainer.events.append("t_flush")))
+    trainer.trainer_mode = "sync"
+    trainer.config.actor_rollout_ref.rollout.free_cache_engine = False
+    trainer._aux_engine_version = lambda: 8
     trainer.llm_server_manager = SimpleNamespace(
+        get_pool_weight_transfer_targets=SimpleNamespace(
+            remote=lambda pool: SimpleNamespace(server_handles=[student_srv] if pool == "hybrid" else [])
+        ),
         get_all_servers=SimpleNamespace(remote=lambda: ["s0"]),
         remove_servers=SimpleNamespace(remote=lambda servers: trainer.events.append("remove")),
     )
     trainer.teacher_model_manager = SimpleNamespace(
+        server_handles={"default": [teacher_srv]},
         abort_replicas=lambda *, reject_request, reset_prefix_cache: trainer.events.append(
             f"t_abort:{reject_request}:{reset_prefix_cache}"
-        )
+        ),
     )
+    trainer._aux.maybe_reclaim(trainer)
+    assert trainer.events == ["s_flush", "t_flush", f"verl-{ns}/{ns}%3A7/", f"verl-opd-default-{ns}/{ns}%3A7/"]
+    trainer.events.clear()
+    trainer._aux.maybe_reclaim(trainer)
+    assert trainer.events == []
+
+    trainer.config.actor_rollout_ref.rollout.free_cache_engine = True
+    trainer._aux_engine_version = lambda: 9
+    trainer._aux.maybe_reclaim(trainer)
+    assert trainer.events == ["t_flush", f"verl-{ns}/{ns}%3A8/", f"verl-opd-default-{ns}/{ns}%3A8/"]
+
+    trainer.events.clear()
     trainer._aux.cleanup(trainer)
     assert trainer.events == [
         "standalone_wait",

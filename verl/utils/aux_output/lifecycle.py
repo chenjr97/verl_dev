@@ -75,11 +75,13 @@ class AuxTrainerState:
         namespace: str,
         restore_prefix: str,
         *,
+        routed_experts: bool = True,
         teacher_topk: bool,
     ) -> None:
         self.roots = roots
         self.namespace = namespace
         self.restore_prefix = restore_prefix
+        self.routed_experts = routed_experts
         self.teacher_topk = teacher_topk
         self.dispatch_floor: dict[int, int | None] = {}
         self.last_cleaned_version: int = -1
@@ -94,6 +96,7 @@ class AuxTrainerState:
             roots=tuple(aux_store_cfg.object_key_prefixes),
             namespace=str(aux_store_cfg.namespace),
             restore_prefix=str(aux_store_cfg.restore_key_prefix),
+            routed_experts=bool(aux_store_cfg.routed_experts),
             teacher_topk=bool(aux_store_cfg.teacher_topk),
         )
 
@@ -104,15 +107,34 @@ class AuxTrainerState:
         self.last_cleaned_version = global_steps - 1
         self.pending_restore_gc = True
 
-    def maybe_reclaim(self, trainer: PPOTrainer) -> None:
-        if trainer.trainer_mode == "sync" and not trainer.config.actor_rollout_ref.rollout.free_cache_engine:
+    def _flush_sync_writers(self, trainer: PPOTrainer) -> None:
+        if trainer.trainer_mode != "sync":
             return
+        handles = []
+        if (
+            self.routed_experts
+            and not trainer.config.actor_rollout_ref.rollout.free_cache_engine
+            and trainer.llm_server_manager is not None
+        ):
+            from verl.workers.rollout.llm_server import LLMServerManager
+
+            targets = ray.get(
+                trainer.llm_server_manager.get_pool_weight_transfer_targets.remote(LLMServerManager.HYBRID_POOL)
+            )
+            handles.extend(targets.server_handles)
+        if self.teacher_topk and trainer.teacher_model_manager is not None:
+            for server_group in trainer.teacher_model_manager.server_handles.values():
+                handles.extend(server_group)
+        if handles:
+            ray.get([handle.flush_aux_output.remote() for handle in handles])
+
+    def maybe_reclaim(self, trainer: PPOTrainer, partition_id: str = "train") -> None:
         engine_version = trainer._aux_engine_version()
         if engine_version is None:
             return
         import transfer_queue as tq
 
-        items = (tq.kv_list("train") or {}).get("train", {})
+        items = (tq.kv_list(partition_id) or {}).get(partition_id, {})
         watermark = aux_watermark(items, engine_version, self.dispatch_floor)
         if watermark is None:
             return
@@ -131,6 +153,7 @@ class AuxTrainerState:
                 for root in self.roots
                 for version in range(next_clean_version, watermark)
             )
+        self._flush_sync_writers(trainer)
         trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, prefixes)
         self.pending_restore_gc = False
         if watermark > next_clean_version:

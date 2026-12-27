@@ -629,7 +629,7 @@ class PPOTrainer(ABC):
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
                     if self._aux is not None:
-                        self._aux.maybe_reclaim(self)
+                        self._aux.maybe_reclaim(self, batch.partition_id)
                 finally:
                     self._stop_profiling()
 

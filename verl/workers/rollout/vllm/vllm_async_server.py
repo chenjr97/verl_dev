@@ -1272,6 +1272,18 @@ class vLLMHttpServer:
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
 
+    async def flush_aux_output(self) -> None:
+        """Drain pending auxiliary-output writes across DP shards without clearing caches."""
+        if self.node_rank != 0 or not hasattr(self, "engine"):
+            return
+        aux_cfg = self.engine.vllm_config.aux_output_config
+        if not aux_cfg.enabled or aux_cfg.object_key_prefix is None:
+            return
+        try:
+            await self.engine.pause_generation(mode="wait", clear_cache=False)
+        finally:
+            await self.engine.resume_generation()
+
     async def abort_all_requests(
         self,
         reset_prefix_cache: bool = True,
