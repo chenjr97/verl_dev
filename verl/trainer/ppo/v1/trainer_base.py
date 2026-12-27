@@ -178,7 +178,7 @@ class PPOTrainer(ABC):
         self.local_trigger_step = 0
         self._aux = AuxTrainerState.from_config(self.config)
 
-    def _aux_v_engine(self) -> int | None:
+    def _aux_engine_version(self) -> int | None:
         return self.checkpoint_manager._applied_global_steps if self.checkpoint_manager is not None else None
 
     def _aux_checkpoint_managers(self) -> list:
@@ -563,7 +563,7 @@ class PPOTrainer(ABC):
         self.global_steps += 1
         SkipManager.set_step(self.global_steps)
         if self._aux is not None:
-            self._aux.record_dispatch_floor(self.global_steps, self._aux_v_engine())
+            self._aux.record_dispatch_floor(self.global_steps, self._aux_engine_version())
         resume_metrics = ray.get(
             self.streaming_dataloader.load_checkpoint.remote(
                 self._resume_checkpoint_dir,
@@ -596,7 +596,7 @@ class PPOTrainer(ABC):
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
                 if self._aux is not None:
-                    self._aux.record_dispatch_floor(self.global_steps, self._aux_v_engine())
+                    self._aux.record_dispatch_floor(self.global_steps, self._aux_engine_version())
                 self.on_step_begin()
 
                 self._start_profiling()

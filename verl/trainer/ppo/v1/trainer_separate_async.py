@@ -268,25 +268,27 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             self.switch_to_rollout()
         self.standalone_checkpoint_manager.wait_for_weight_update()
 
-    def _aux_v_engine(self) -> int | None:
-        standalone_v = self.standalone_checkpoint_manager._applied_global_steps
-        if standalone_v is None:
+    def _aux_engine_version(self) -> int | None:
+        standalone_version = self.standalone_checkpoint_manager._applied_global_steps
+        if standalone_version is None:
             return None
         if (
             self._enable_hybrid_replicas
             and self.checkpoint_manager is not None
             and self.current_mode == HybridEngineMode.ROLLOUT
         ):
-            hybrid_v = self.checkpoint_manager._applied_global_steps
-            return None if hybrid_v is None else min(standalone_v, hybrid_v)
-        return standalone_v
+            hybrid_version = self.checkpoint_manager._applied_global_steps
+            return None if hybrid_version is None else min(standalone_version, hybrid_version)
+        return standalone_version
 
     def _aux_checkpoint_managers(self) -> list:
-        return [cm for cm in (self.standalone_checkpoint_manager, self.checkpoint_manager) if cm is not None]
+        return [
+            manager for manager in (self.standalone_checkpoint_manager, self.checkpoint_manager) if manager is not None
+        ]
 
     def _get_sampleable_count(self, global_steps: int) -> int:
         if self._aux is not None:
-            self._aux.record_dispatch_floor(global_steps, self._aux_v_engine())
+            self._aux.record_dispatch_floor(global_steps, self._aux_engine_version())
         return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
 
     def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:

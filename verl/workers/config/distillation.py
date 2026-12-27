@@ -39,7 +39,11 @@ def iter_active_teacher_configs(teacher_models: Mapping[str, Any]) -> list[tuple
     assert "teacher_model" in teacher_models
     if len(teacher_models) == 1:
         return [("default", teacher_models["teacher_model"])]
-    return [(cfg.get("key"), cfg) for name, cfg in teacher_models.items() if name != "teacher_model"]
+    return [
+        (teacher_cfg.get("key"), teacher_cfg)
+        for entry_name, teacher_cfg in teacher_models.items()
+        if entry_name != "teacher_model"
+    ]
 
 
 @dataclass

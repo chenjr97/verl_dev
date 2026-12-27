@@ -1283,11 +1283,11 @@ class StreamingDataloaderAsync(StreamingDataloader):
         # kv_batch_get returns only fields shared by every key in the request.
         trajectory_puts: list[tuple[list[str], TensorDict | None, list[dict]]] = []
         if retained_trajectories:
-            raw_kw = {"resolve_aux": False} if hasattr(tq, "AuxRef") else {}
+            aux_get_kwargs = {"resolve_aux": False} if hasattr(tq, "AuxRef") else {}
             ready_fields_by_key = tq.kv_exists(
                 keys=[old_key for old_key, _, _, _ in retained_trajectories],
                 partition_id=partition_id,
-                **raw_kw,
+                **aux_get_kwargs,
             )
             groups_by_fields: dict[tuple[str, ...], list[tuple[str, str, int, dict]]] = defaultdict(list)
             for entry in retained_trajectories:
@@ -1305,7 +1305,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
                         keys=old_keys,
                         partition_id=partition_id,
                         select_fields=list(field_names),
-                        **raw_kw,
+                        **aux_get_kwargs,
                     )
                     if "session_id" in fields:
                         value = fields["session_id"]

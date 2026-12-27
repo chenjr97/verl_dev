@@ -36,7 +36,7 @@ from verl.experimental.agent_loop.tools.schemas import (
     OpenAIFunctionParsedSchema,
     ToolResponse,
 )
-from verl.utils.aux_output import clip_aux_spans, stitch_aux_spans
+from verl.utils.aux_output import AuxSpan, clip_aux_spans, stitch_aux_spans
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.replica import TokenOutput
@@ -99,7 +99,7 @@ class AgentData:
         self.tool_calls: list[FunctionCall] = []
 
         self.routed_experts = None
-        self.aux_objects: Optional[list[tuple[str, int, int]]] = None
+        self.aux_objects: Optional[list[AuxSpan]] = None
 
         # Extra fields for dynamic addition, e.g., tool session data
         self.extra_fields: dict[str, Any] = {}

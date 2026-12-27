@@ -789,7 +789,7 @@ class vLLMHttpServer:
         # change which completion verl reads from final_res.outputs[0].
         if (sampling_params.get("n") or 1) == 1:
             sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
-        req_cache_salt = sampling_params.pop("cache_salt", None)
+        request_cache_salt = sampling_params.pop("cache_salt", None)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
@@ -833,7 +833,7 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
-        cache_salt = req_cache_salt or prefix_cache_salt(self.config, self.global_steps)
+        cache_salt = request_cache_salt or prefix_cache_salt(self.config, self.global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 

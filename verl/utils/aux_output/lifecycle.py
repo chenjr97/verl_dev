@@ -31,15 +31,15 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 def aux_watermark(
     items: Mapping[str, Any],
-    v_engine: int | None,
+    engine_version: int | None,
     dispatch_floor: Mapping[int, int | None],
 ) -> int | None:
     """Compute the lowest weight version still protected by live engines, in-flight prompts, or alive trajectories."""
-    if v_engine is None:
+    if engine_version is None:
         return None
     from verl.trainer.ppo.v1 import tq_schema
 
-    watermark = v_engine
+    watermark = engine_version
     for tag in items.values():
         if tq_schema.is_session_tag(tag):
             continue
@@ -82,58 +82,59 @@ class AuxTrainerState:
         self.restore_prefix = restore_prefix
         self.teacher_topk = teacher_topk
         self.dispatch_floor: dict[int, int | None] = {}
-        self.v_cleaned: int = -1
-        self.ckpt_pending_gc: bool = False
+        self.last_cleaned_version: int = -1
+        self.pending_restore_gc: bool = False
 
     @classmethod
     def from_config(cls, config: DictConfig) -> AuxTrainerState | None:
-        aux = OmegaConf.select(config, "transfer_queue.aux_object_store")
-        if aux is None:
+        aux_store_cfg = OmegaConf.select(config, "transfer_queue.aux_object_store")
+        if aux_store_cfg is None:
             return None
         return cls(
-            roots=tuple(aux.object_key_prefixes),
-            namespace=str(aux.namespace),
-            restore_prefix=str(aux.restore_key_prefix),
-            teacher_topk=bool(aux.teacher_topk),
+            roots=tuple(aux_store_cfg.object_key_prefixes),
+            namespace=str(aux_store_cfg.namespace),
+            restore_prefix=str(aux_store_cfg.restore_key_prefix),
+            teacher_topk=bool(aux_store_cfg.teacher_topk),
         )
 
-    def record_dispatch_floor(self, step: int, v_engine: int | None) -> None:
-        self.dispatch_floor.setdefault(step, v_engine)
+    def record_dispatch_floor(self, step: int, engine_version: int | None) -> None:
+        self.dispatch_floor.setdefault(step, engine_version)
 
     def on_load_checkpoint(self, global_steps: int) -> None:
-        self.v_cleaned = global_steps - 1
-        self.ckpt_pending_gc = True
+        self.last_cleaned_version = global_steps - 1
+        self.pending_restore_gc = True
 
     def maybe_reclaim(self, trainer: PPOTrainer) -> None:
         if trainer.trainer_mode == "sync" and not trainer.config.actor_rollout_ref.rollout.free_cache_engine:
             return
-        v_engine = trainer._aux_v_engine()
-        if v_engine is None:
+        engine_version = trainer._aux_engine_version()
+        if engine_version is None:
             return
         import transfer_queue as tq
 
         items = (tq.kv_list("train") or {}).get("train", {})
-        watermark = aux_watermark(items, v_engine, self.dispatch_floor)
+        watermark = aux_watermark(items, engine_version, self.dispatch_floor)
         if watermark is None:
             return
-        if not self.ckpt_pending_gc and watermark <= self.v_cleaned + 1:
+        next_clean_version = self.last_cleaned_version + 1
+        if not self.pending_restore_gc and watermark <= next_clean_version:
             return
 
         from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
 
         prefixes: list[str] = []
-        if self.ckpt_pending_gc:
+        if self.pending_restore_gc:
             prefixes.append(self.restore_prefix)
-        if watermark > self.v_cleaned + 1:
+        if watermark > next_clean_version:
             prefixes.extend(
-                aux_salt_prefix(root, f"{self.namespace}:{v}")
+                aux_salt_prefix(root, f"{self.namespace}:{version}")
                 for root in self.roots
-                for v in range(self.v_cleaned + 1, watermark)
+                for version in range(next_clean_version, watermark)
             )
         trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, prefixes)
-        self.ckpt_pending_gc = False
-        if watermark > self.v_cleaned + 1:
-            self.v_cleaned = watermark - 1
+        self.pending_restore_gc = False
+        if watermark > next_clean_version:
+            self.last_cleaned_version = watermark - 1
 
     def cleanup(self, trainer: PPOTrainer) -> None:
         """Drain rollout and active Aux teacher servers, then reclaim job-scoped auxiliary objects."""
@@ -142,15 +143,15 @@ class AuxTrainerState:
         from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
 
         run_prefixes = [aux_salt_prefix(root, f"{self.namespace}:").removesuffix("/") for root in self.roots]
-        managers = trainer._aux_checkpoint_managers()
+        checkpoint_managers = trainer._aux_checkpoint_managers()
         try:
-            for cm in managers:
-                cm.wait_for_weight_update()
+            for manager in checkpoint_managers:
+                manager.wait_for_weight_update()
             if trainer.llm_server_manager is not None:
                 if servers := ray.get(trainer.llm_server_manager.get_all_servers.remote()):
                     ray.get(trainer.llm_server_manager.remove_servers.remote(servers))
-            for cm in managers:
-                cm.abort_replicas(reject_request=True)
+            for manager in checkpoint_managers:
+                manager.abort_replicas(reject_request=True)
             if self.teacher_topk and trainer.teacher_model_manager is not None:
                 trainer.teacher_model_manager.abort_replicas(reject_request=True, reset_prefix_cache=False)
             trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, run_prefixes)

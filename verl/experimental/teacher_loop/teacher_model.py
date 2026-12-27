@@ -232,15 +232,15 @@ class MultiTeacherModelManager:
         """Remove teacher servers from load balancers and abort in-flight requests on all replicas."""
         await asyncio.gather(
             *[
-                tm.load_balancer_handle.remove_servers.remote(tm.server_addresses)
-                for tm in self.teacher_model_managers.values()
-                if tm.server_addresses
+                manager.load_balancer_handle.remove_servers.remote(manager.server_addresses)
+                for manager in self.teacher_model_managers.values()
+                if manager.server_addresses
             ]
         )
         await asyncio.gather(
             *[
                 replica.abort_all_requests(reject_request=reject_request, reset_prefix_cache=reset_prefix_cache)
-                for tm in self.teacher_model_managers.values()
-                for replica in tm.rollout_replicas
+                for manager in self.teacher_model_managers.values()
+                for replica in manager.rollout_replicas
             ]
         )

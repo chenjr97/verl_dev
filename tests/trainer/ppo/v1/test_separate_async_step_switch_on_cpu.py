@@ -1234,6 +1234,12 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
     inline_cfg = make_cfg("reset", {"aux_output_config": {"compact_layers": True}})
     inline_cfg.transfer_queue.aux_object_store = {"object_store": "mooncake"}
     assert not normalize_aux_output_config(inline_cfg) and inline_cfg.transfer_queue.get("aux_object_store") is None
+    with monkeypatch.context() as mp:
+        mp.delattr(tq, "AuxRef", raising=False)
+        with pytest.raises(RuntimeError, match="AuxRef"):
+            normalize_aux_output_config(make_cfg("salt", {"aux_output_config": {"object_store": "mooncake"}}))
+    if not hasattr(tq, "AuxRef"):
+        monkeypatch.setattr(tq, "AuxRef", object, raising=False)
     with pytest.raises(ValueError, match="salt"):
         normalize_aux_output_config(make_cfg("reset", {"aux_output_config": {"object_store": "mooncake"}}))
 
@@ -1293,11 +1299,11 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
         tq, "kv_list", lambda _pid=None: {"train": {"old_0_0": {"status": "success", "global_steps": 5}, "p8": p8}}
     )
     trainer._aux.maybe_reclaim(trainer)
-    assert trainer.events == [] and trainer._aux.ckpt_pending_gc
+    assert trainer.events == [] and trainer._aux.pending_restore_gc
 
     monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {"p8": p8}})
     trainer._aux.maybe_reclaim(trainer)
-    assert trainer.events == [f"verl-{ns}/{ns}%3Ackpt%3A"] and not trainer._aux.ckpt_pending_gc
+    assert trainer.events == [f"verl-{ns}/{ns}%3Ackpt%3A"] and not trainer._aux.pending_restore_gc
 
     trainer.events.clear()
     monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {}})

@@ -156,11 +156,11 @@ def construct_minimal_padding_template(
     else:
         template_sample.pop("routed_experts", None)
     aux_ref_cls = getattr(tq, "AuxRef", None)
-    if aux_ref_cls is not None:
+    if isinstance(aux_ref_cls, type):
         for key, value in list(template_sample.items()):
-            raw = unwrap_non_tensor_data(value)
-            if isinstance(raw, aux_ref_cls):
-                template_sample[key] = raw.zero_like(sequence_length)
+            unwrapped_value = unwrap_non_tensor_data(value)
+            if isinstance(unwrapped_value, aux_ref_cls):
+                template_sample[key] = unwrapped_value.zero_like(sequence_length)
 
     # Padding flag is deployed to protect metrics calculation (e.g. response length, score, reward).
     template_tag.update(
@@ -188,8 +188,8 @@ def append_padding_samples(
     # Take the first trajectory as the metadata template for padding data.
     source_idx = 0
     source_key = batch.keys[source_idx]
-    raw_kw = {"resolve_aux": False} if hasattr(tq, "AuxRef") else {}
-    source_td = tq.kv_batch_get(keys=[source_key], partition_id=batch.partition_id, **raw_kw)[0]
+    get_kwargs = {"resolve_aux": False} if hasattr(tq, "AuxRef") else {}
+    source_td = tq.kv_batch_get(keys=[source_key], partition_id=batch.partition_id, **get_kwargs)[0]
 
     # Construct the aligned padding template
     template_sample, template_tag = construct_minimal_padding_template(source_td, batch.tags[source_idx], eos_token_id)

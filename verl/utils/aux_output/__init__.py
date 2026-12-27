@@ -13,14 +13,14 @@
 # limitations under the License.
 
 from .config import normalize_aux_output_config
-from .spans import (
+from .lifecycle import AuxTrainerState, aux_watermark, reclaim_aux_prefixes
+from .rollout import (
     AuxSpan,
     clip_aux_spans,
     pack_agent_aux_refs,
     stitch_aux_spans,
     validate_tq_aux_fields,
 )
-from .trainer import AuxTrainerState, aux_watermark, reclaim_aux_prefixes
 
 __all__ = [
     "AuxSpan",

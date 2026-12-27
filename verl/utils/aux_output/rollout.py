@@ -16,20 +16,21 @@ from typing import Any
 
 from omegaconf import DictConfig
 
+# (object_key, start_token, end_token)
 AuxSpan = tuple[str, int, int]
 
 
 def clip_aux_spans(spans: list[AuxSpan] | None, end: int, start: int = 0) -> list[AuxSpan] | None:
     if spans is None:
         return None
-    out: list[AuxSpan] = []
-    for key, lo, hi in spans:
-        if lo >= end:
+    clipped: list[AuxSpan] = []
+    for object_key, span_start, span_end in spans:
+        if span_start >= end:
             break
-        if hi <= start:
+        if span_end <= start:
             continue
-        out.append((key, max(lo, start), min(hi, end)))
-    return out
+        clipped.append((object_key, max(span_start, start), min(span_end, end)))
+    return clipped
 
 
 def stitch_aux_spans(previous: list[AuxSpan] | None, incoming: list[AuxSpan] | None) -> list[AuxSpan] | None:
@@ -38,12 +39,12 @@ def stitch_aux_spans(previous: list[AuxSpan] | None, incoming: list[AuxSpan] | N
     if not previous:
         return list(incoming)
 
-    covered = previous[-1][2]
-    result = list(previous)
-    for key, lo, hi in incoming:
-        if hi > covered:
-            result.append((key, max(lo, covered), hi))
-    return result
+    covered_end = previous[-1][2]
+    stitched = list(previous)
+    for object_key, span_start, span_end in incoming:
+        if span_end > covered_end:
+            stitched.append((object_key, max(span_start, covered_end), span_end))
+    return stitched
 
 
 def pack_agent_aux_refs(output: dict[str, Any], extra_fields: dict[str, Any]) -> None:
@@ -60,8 +61,8 @@ def pack_agent_aux_refs(output: dict[str, Any], extra_fields: dict[str, Any]) ->
     if aux_objects:
         output["__aux__"] = tq.AuxRef.from_spans(clip_aux_spans(aux_objects, total_length), seq_len=total_length)
     if teacher_aux_objects is not None:
-        spans = clip_aux_spans(teacher_aux_objects, end=total_length - 1, start=max(prompt_len - 1, 0))
-        output["__aux_teacher__"] = tq.AuxRef.from_spans(spans, seq_len=total_length)
+        teacher_spans = clip_aux_spans(teacher_aux_objects, end=total_length - 1, start=max(prompt_len - 1, 0))
+        output["__aux_teacher__"] = tq.AuxRef.from_spans(teacher_spans, seq_len=total_length)
 
 
 def validate_tq_aux_fields(
