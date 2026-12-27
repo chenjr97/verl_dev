@@ -36,9 +36,10 @@ from verl.experimental.agent_loop.tools.schemas import (
     OpenAIFunctionParsedSchema,
     ToolResponse,
 )
+from verl.utils.aux_output import clip_aux_spans, stitch_aux_spans
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
-from verl.workers.rollout.replica import TokenOutput, clip_aux_spans, stitch_aux_spans
+from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

@@ -204,8 +204,47 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
     output = _output(
         {"response_topk_ids": [[11, 13], [12, 14]], "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5]]}
     )
+    worker = _DummyWorker(topk_log_probs=2)
+    teacher_reqs: list[dict] = []
+    has_aux_ref = hasattr(agent_loop_tq.tq, "AuxRef")
+    if has_aux_ref:
+        from verl.experimental.teacher_loop.teacher_manager import AsyncTeacherLLMServerManager
 
-    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), output, validate=False)
+        async def _fake_gen(**kwargs):
+            teacher_reqs.append(kwargs)
+            return SimpleNamespace(aux_objects=[("verl-opd-default-ns1/ns1%3A0/" + "11" * 32, 0, 5)])
+
+        worker.config = OmegaConf.create(
+            {
+                "distillation": {
+                    "_target_": "verl.workers.config.DistillationConfig",
+                    "enabled": True,
+                    "n_gpus_per_node": 2,
+                    "nnodes": 1,
+                    "distillation_loss": {
+                        "_target_": "verl.workers.config.DistillationLossConfig",
+                        "loss_mode": "forward_kl_topk",
+                        "topk": 16,
+                    },
+                    "teacher_models": {
+                        "teacher_model": {
+                            "_target_": "verl.workers.config.DistillationTeacherModelConfig",
+                            "model_path": "m",
+                            "inference": {"_target_": "verl.workers.config.RolloutConfig", "name": "vllm"},
+                        }
+                    },
+                },
+                "transfer_queue": {
+                    "aux_object_store": {"namespace": "ns1", "routed_experts": False, "teacher_topk": True}
+                },
+            }
+        )
+        worker.distillation_enabled, worker.teacher_key = True, "data_source"
+        worker.teacher_server_manager = AsyncTeacherLLMServerManager(
+            config=worker.config, teacher_client={"default": SimpleNamespace(generate=_fake_gen)}
+        )
+
+    fields = await _postprocess(monkeypatch, worker, output, validate=False)
 
     ids, log_probs = fields["rollout_topk_ids"][0], fields["rollout_topk_log_probs"][0]
     assert ids.shape == (5, 2) and ids.dtype == torch.int32
@@ -215,11 +254,19 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
     assert ids[0].tolist() == [0, 1] and ids[4].tolist() == [0, 1]
     assert "response_topk_ids" not in fields["extra_fields"][0]
     assert fields["rollout_support_complete"][0].tolist() == [True, True, False, False, True]
+    if has_aux_ref:
+        assert teacher_reqs[-1]["sampling_params"]["prompt_logprobs"] is None
+        assert teacher_reqs[-1]["sampling_params"]["cache_salt"] == "ns1:0"
+        assert "__aux__" not in fields.keys()
+        assert fields["__aux_teacher__"][0].to_spans() == [("verl-opd-default-ns1/ns1%3A0/" + "11" * 32, 2, 4)]
+        val_fields = await _postprocess(monkeypatch, worker, _output({}), validate=True)
+        assert len(teacher_reqs) == 1 and "__aux_teacher__" not in val_fields.keys()
 
-    aux_worker = _DummyWorker(topk_log_probs=2)
-    aux_worker.config = OmegaConf.create({"transfer_queue": {"aux_object_store": {"object_store": "mooncake"}}})
+    worker.config = OmegaConf.create(
+        {"transfer_queue": {"aux_object_store": {"routed_experts": True, "teacher_topk": False}}}
+    )
     with pytest.raises(AssertionError, match="__aux__"):
-        await _postprocess(monkeypatch, aux_worker, output, validate=False)
+        await _postprocess(monkeypatch, worker, output, validate=False)
 
 
 @pytest.mark.asyncio

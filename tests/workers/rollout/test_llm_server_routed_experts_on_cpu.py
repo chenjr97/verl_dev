@@ -174,20 +174,21 @@ async def test_resume_appends_only_newly_generated_routing(monkeypatch, backend)
         import transfer_queue as tq
 
         from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
-        from verl.workers.rollout.replica import clip_aux_spans
+        from verl.utils.aux_output import clip_aux_spans
 
         assert output.aux_objects == [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5), (d2 + h1, 5, 6), (d2 + h2, 6, 8)]
-        expected_clipped = [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5), (d2 + h1, 5, 6)]
-        assert clip_aux_spans(output.aux_objects, 6) == expected_clipped
+        assert clip_aux_spans(output.aux_objects, 5, start=2) == [(d1 + h0, 2, 3), (d1 + "tail-1", 3, 5)]
         if hasattr(tq, "AuxRef"):
             as_dict = AgentLoopOutput(
                 prompt_ids=[1, 2, 3],
                 response_ids=[101, 102, 103],
                 response_mask=[1, 1, 1],
                 aux_objects=output.aux_objects,
+                extra_fields={"teacher_aux_objects": [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 6)]},
                 metrics=AgentLoopMetrics(),
             ).as_dict()
-            assert as_dict["__aux__"].to_spans() == expected_clipped
+            assert as_dict["__aux__"].to_spans() == [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5), (d2 + h1, 5, 6)]
+            assert as_dict["__aux_teacher__"].to_spans() == [(d1 + h0, 2, 3), (d1 + "tail-1", 3, 5)]
 
 
 @pytest.mark.asyncio

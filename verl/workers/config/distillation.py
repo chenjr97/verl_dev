@@ -14,18 +14,32 @@
 
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from verl.base_config import BaseConfig
 from verl.utils.misc.config import omega_conf_to_dataclass
 
 from .rollout import RolloutConfig
 
-__all__ = ["DistillationLossConfig", "DistillationTeacherModelConfig", "DistillationConfig"]
+__all__ = [
+    "DistillationLossConfig",
+    "DistillationTeacherModelConfig",
+    "DistillationConfig",
+    "iter_active_teacher_configs",
+]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def iter_active_teacher_configs(teacher_models: Mapping[str, Any]) -> list[tuple[str | None, Any]]:
+    """Return ``(key, teacher_cfg)`` for each active entry in ``distillation.teacher_models``."""
+    assert "teacher_model" in teacher_models
+    if len(teacher_models) == 1:
+        return [("default", teacher_models["teacher_model"])]
+    return [(cfg.get("key"), cfg) for name, cfg in teacher_models.items() if name != "teacher_model"]
 
 
 @dataclass
@@ -310,10 +324,10 @@ class DistillationConfig(BaseConfig):
             )
 
     def _resolve_teacher_models(self) -> dict[str, DistillationTeacherModelConfig]:
-        assert "teacher_model" in self.teacher_models
+        active_entries = iter_active_teacher_configs(self.teacher_models)
         if len(self.teacher_models) == 1:
             # Single teacher occupies the entire teacher resource pool.
-            teacher_model = self.teacher_models["teacher_model"]
+            _, teacher_model = active_entries[0]
             inference = teacher_model.inference
             per_replica = (
                 inference.tensor_model_parallel_size
@@ -334,7 +348,7 @@ class DistillationConfig(BaseConfig):
 
         # Teacher models dict is keyed by teacher_key instead of YAML entry name
         teacher_models = {}
-        for teacher_config in self.teacher_models.values():
+        for _, teacher_config in active_entries:
             teacher_config = omega_conf_to_dataclass(teacher_config, dataclass_type=DistillationTeacherModelConfig)
             teacher_config.check_configured()
             if teacher_config.key in teacher_models:

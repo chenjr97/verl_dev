@@ -789,6 +789,7 @@ class vLLMHttpServer:
         # change which completion verl reads from final_res.outputs[0].
         if (sampling_params.get("n") or 1) == 1:
             sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
+        req_cache_salt = sampling_params.pop("cache_salt", None)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
@@ -832,7 +833,7 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
-        cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        cache_salt = req_cache_salt or prefix_cache_salt(self.config, self.global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
@@ -904,10 +905,11 @@ class vLLMHttpServer:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 
         routed_experts = None
-        aux_objects = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
-            aux_objects = getattr(final_res.outputs[0], "aux_objects", None)
+        aux_objects = None
+        if "aux_output_config" in (self.config.engine_kwargs.get("vllm") or {}):
+            aux_objects = final_res.outputs[0].aux_objects
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason

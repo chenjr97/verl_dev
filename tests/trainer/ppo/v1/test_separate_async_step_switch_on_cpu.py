@@ -1203,54 +1203,78 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
     import types
     from urllib.parse import quote
 
-    from omegaconf import OmegaConf
+    import transfer_queue as tq
 
-    from verl.trainer.main_ppo import normalize_aux_output_config
-    from verl.trainer.ppo.v1 import trainer_base
+    from verl.utils.aux_output import AuxTrainerState, normalize_aux_output_config
 
-    def make_cfg(invalidation, vllm_kwargs):
+    def make_cfg(invalidation="salt", vllm_kwargs=None, *, r3=True, teachers=None):
+        distill = None
+        if teachers is not None:
+            distill = {
+                "enabled": True,
+                "distillation_loss": {"loss_mode": "forward_kl_topk", "topk": 32},
+                "teacher_models": teachers,
+            }
         return OmegaConf.create(
             {
                 "actor_rollout_ref": {
                     "rollout": {
                         "name": "vllm",
-                        "enable_rollout_routing_replay": True,
+                        "enable_rollout_routing_replay": r3,
                         "enable_prefix_caching": True,
                         "external_kv_cache_invalidation": invalidation,
-                        "engine_kwargs": {"vllm": vllm_kwargs},
+                        "engine_kwargs": {"vllm": vllm_kwargs or {}},
                     }
                 },
+                "distillation": distill,
                 "transfer_queue": {},
             }
         )
 
     inline_cfg = make_cfg("reset", {"aux_output_config": {"compact_layers": True}})
     inline_cfg.transfer_queue.aux_object_store = {"object_store": "mooncake"}
-    assert not normalize_aux_output_config(inline_cfg)
-    assert inline_cfg.transfer_queue.get("aux_object_store") is None
+    assert not normalize_aux_output_config(inline_cfg) and inline_cfg.transfer_queue.get("aux_object_store") is None
     with pytest.raises(ValueError, match="salt"):
         normalize_aux_output_config(make_cfg("reset", {"aux_output_config": {"object_store": "mooncake"}}))
 
-    obj_cfg = make_cfg("salt", {"aux-output-config": {"object_store": "mooncake"}})
-    assert normalize_aux_output_config(obj_cfg)
-    aux_store = obj_cfg.transfer_queue.aux_object_store
-    assert aux_store.object_store == "mooncake"
-    parsed_aux = json.loads(obj_cfg.actor_rollout_ref.rollout.engine_kwargs.vllm.aux_output_config)
-    assert parsed_aux["object_key_prefix"] == aux_store.object_key_prefix
-    assert obj_cfg.actor_rollout_ref.rollout.prefix_cache_namespace == aux_store.namespace
+    # OPD-only multi-teacher: skips template 'teacher_model' & rejects half-open teacher configs.
+    mc_vllm = {"vllm": {"aux_output_config": {"object_store": "mooncake"}}}
+    opd_cfg = make_cfg(
+        r3=False,
+        teachers={
+            "teacher_model": {"inference": {"name": "sglang"}},
+            "t1": {"key": "math/t1", "inference": {"name": "vllm", "engine_kwargs": mc_vllm}},
+            "t2": {"key": "code_t2", "inference": {"name": "vllm"}},
+        },
+    )
+    with pytest.raises(ValueError, match="all active teachers"):
+        normalize_aux_output_config(opd_cfg)
+    opd_cfg.distillation.teacher_models.t2.inference.engine_kwargs = mc_vllm
+    assert normalize_aux_output_config(opd_cfg)
+    assert not opd_cfg.transfer_queue.aux_object_store.routed_experts
 
-    # Pre-dispatching step 8 while standalone is still at v6 holds the watermark at v6 until step 8 drains.
+    # Dual R3 + Top-K OPD derives teacher config and feeds directly into AuxTrainerState lifecycle.
+    dual_cfg = make_cfg(
+        "salt",
+        {"aux-output-config": {"object_store": "mooncake"}},
+        teachers={"teacher_model": {"inference": {"name": "vllm"}}},
+    )
+    assert normalize_aux_output_config(dual_cfg)
+    ns = dual_cfg.actor_rollout_ref.rollout.prefix_cache_namespace
+    t_inf = dual_cfg.distillation.teacher_models.teacher_model.inference
+    assert json.loads(t_inf.engine_kwargs.vllm.aux_output_config)["return_topk_logprobs"] == 32
+    assert t_inf.enable_prefix_caching
+
     trainer = _trainer(global_steps=7, total_training_steps=10)
     del trainer._get_sampleable_count
     trainer.streaming_dataloader = SimpleNamespace(
         count_sampleable=SimpleNamespace(remote=trainer.sample_source.count_sampleable)
     )
-    trainer.trainer_mode = "separate_async"
-    trainer.current_mode = HybridEngineMode.TRAINER
+    trainer.trainer_mode, trainer.current_mode = "separate_async", HybridEngineMode.TRAINER
     trainer.standalone_checkpoint_manager._applied_global_steps = 6
-    trainer._aux_gc_config = ("shared-root", "ns1")
-    trainer._aux_dispatch_floor = {7: 6}
-    trainer._aux_v_cleaned = 5
+    trainer._aux = AuxTrainerState.from_config(dual_cfg)
+    trainer._aux.v_cleaned = 5
+    trainer._aux.dispatch_floor = {7: 6}
 
     assert trainer._get_sampleable_count(8) == 0
     trainer.standalone_checkpoint_manager._applied_global_steps = 7
@@ -1260,31 +1284,37 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
     for mod_name in ("vllm", "vllm.distributed", "vllm.distributed.aux_output_connector"):
         monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
     monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", fake_mod)
-
     trainer.actor_rollout_wg = SimpleNamespace(
         execute_func_rank_zero=lambda fn, prefixes: trainer.events.extend(prefixes)
     )
 
-    inflight = {"train": {"p8": {"is_prompt": True, "status": "running", "global_steps": 8}}}
-    monkeypatch.setattr(trainer_base.tq, "kv_list", lambda _pid=None: inflight)
-    trainer._maybe_reclaim_aux_objects()
+    p8 = {"is_prompt": True, "status": "running", "global_steps": 8}
+    monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {"p8": p8}})
+    trainer._aux.maybe_reclaim(trainer)
     assert trainer.events == []
 
-    monkeypatch.setattr(trainer_base.tq, "kv_list", lambda _pid=None: {"train": {}})
-    trainer._maybe_reclaim_aux_objects()
-    assert trainer.events == ["shared-root/ns1%3A6/"]
+    monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {}})
+    trainer._aux.maybe_reclaim(trainer)
+    assert trainer.events == [f"verl-{ns}/{ns}%3A6/", f"verl-opd-default-{ns}/{ns}%3A6/"]
 
     trainer.events.clear()
     trainer.llm_server_manager = SimpleNamespace(
         get_all_servers=SimpleNamespace(remote=lambda: ["s0"]),
         remove_servers=SimpleNamespace(remote=lambda servers: trainer.events.append("remove")),
     )
-    trainer.cleanup_aux_objects()
+    trainer.teacher_model_manager = SimpleNamespace(
+        abort_replicas=lambda *, reject_request, reset_prefix_cache: trainer.events.append(
+            f"t_abort:{reject_request}:{reset_prefix_cache}"
+        )
+    )
+    trainer._aux.cleanup(trainer)
     assert trainer.events == [
         "standalone_wait",
         "hybrid_wait",
         "remove",
         "standalone_abort",
         "hybrid_abort",
-        "shared-root/ns1%3A",
+        "t_abort:True:False",
+        f"verl-{ns}/{ns}%3A",
+        f"verl-opd-default-{ns}/{ns}%3A",
     ]

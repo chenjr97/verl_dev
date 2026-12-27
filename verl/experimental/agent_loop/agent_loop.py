@@ -48,6 +48,7 @@ from transformers import AutoProcessor, AutoTokenizer
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
+from verl.utils.aux_output import AuxSpan, pack_agent_aux_refs
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
 from verl.utils.logger.rollout_trace import (
@@ -99,7 +100,7 @@ class AgentLoopOutput(BaseModel):
     """Log probabilities for the response tokens."""
     routed_experts: Optional[Any] = None
     """Routed experts for the total tokens."""
-    aux_objects: Optional[list[tuple[str, int, int]]] = None
+    aux_objects: Optional[list[AuxSpan]] = None
     """Auxiliary object-store spans for routed experts."""
     multi_modal_data: Optional[dict[str, Any]] = None
     """Multi-modal data for multi-modal tools."""
@@ -143,16 +144,6 @@ class AgentLoopOutput(BaseModel):
             aligned[:num_rows] = routed_experts[:num_rows]
             output["routed_experts"] = aligned
 
-        aux_objects = output.pop("aux_objects", None)
-        if aux_objects:
-            import transfer_queue as tq
-
-            from verl.workers.rollout.replica import clip_aux_spans
-
-            total_length = output["prompts"].size(0) + output["responses"].size(0)
-            spans = clip_aux_spans(aux_objects, total_length)
-            output["__aux__"] = tq.AuxRef.from_spans(spans, seq_len=total_length)
-
         # rm_scores: reward score for each token
         reward_score = output.pop("reward_score", None)
         if reward_score is not None:
@@ -163,6 +154,7 @@ class AgentLoopOutput(BaseModel):
         # Mutating a default dict does not add the field to Pydantic's fields-set,
         # so model_dump(exclude_unset=True) can omit populated extra fields.
         extra_fields = output.setdefault("extra_fields", self.extra_fields.copy())
+        pack_agent_aux_refs(output, extra_fields)
         teacher_ids, teacher_logprobs = (
             extra_fields.pop("teacher_ids", None),
             extra_fields.pop("teacher_logprobs", None),
@@ -1176,15 +1168,15 @@ class AgentLoopWorker:
                 if routing_value is not None:
                     # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
                     routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
-            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+            teacher_fields = await self.teacher_server_manager.compute_teacher_logprobs_single(
                 sequence_ids=prompt_ids + response_ids,
                 multi_modal_data=output.multi_modal_data,
                 mm_processor_kwargs=output.mm_processor_kwargs,
-                mm_processor_output=getattr(output, "mm_processor_output", None),
+                mm_processor_output=output.mm_processor_output,
                 routing_key=routing_key,
+                global_steps=sample_kwargs.get("global_steps") if sample_kwargs is not None else None,
             )
-            output.extra_fields["teacher_ids"] = teacher_ids
-            output.extra_fields["teacher_logprobs"] = teacher_logprobs
+            output.extra_fields.update(teacher_fields)
 
     def _postprocess(
         self,

@@ -52,6 +52,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # replicas are enabled unless hybrid_rollout.enable_switch=False.
     _enable_hybrid_replicas = True
     _standalone_pool_ref = None
+    standalone_checkpoint_manager = None
 
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
@@ -280,8 +281,12 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return None if hybrid_v is None else min(standalone_v, hybrid_v)
         return standalone_v
 
+    def _aux_checkpoint_managers(self) -> list:
+        return [cm for cm in (self.standalone_checkpoint_manager, self.checkpoint_manager) if cm is not None]
+
     def _get_sampleable_count(self, global_steps: int) -> int:
-        self._record_aux_dispatch_floor(global_steps)
+        if self._aux is not None:
+            self._aux.record_dispatch_floor(global_steps, self._aux_v_engine())
         return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
 
     def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:

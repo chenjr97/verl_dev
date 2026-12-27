@@ -11,18 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import json
 import logging
 import os
-import uuid
-from collections.abc import Mapping
 from contextlib import ExitStack
 from pprint import pprint
 
 import hydra
 import ray
 import torch
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.plugin.platform import get_platform
@@ -34,6 +31,7 @@ from verl.trainer.constants_ppo import (
 )
 from verl.trainer.ppo.utils import need_critic, need_reference_policy
 from verl.trainer.utils.config import validate_config
+from verl.utils.aux_output import normalize_aux_output_config
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.logger import configure_verl_logging
 
@@ -118,72 +116,6 @@ def run_ppo(config, task_runner_class) -> None:
 STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S = float(os.getenv("VERL_STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S", "30"))
 
 
-def normalize_aux_output_config(config: DictConfig) -> bool:
-    """Normalize and validate vLLM object-store AuxOutput config once at job startup."""
-    # Only vLLM can enable AuxOutput. The TQ settings are derived for this run.
-    with open_dict(config.transfer_queue):
-        config.transfer_queue.pop("aux_object_store", None)
-
-    vllm_kwargs = OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm")
-    if not vllm_kwargs:
-        return False
-
-    underscore = vllm_kwargs.get("aux_output_config")
-    hyphen = vllm_kwargs.get("aux-output-config")
-    if underscore is not None and hyphen is not None:
-        raise ValueError(
-            "Specify only one of actor_rollout_ref.rollout.engine_kwargs.vllm.aux_output_config or aux-output-config"
-        )
-    raw = underscore if underscore is not None else hyphen
-    if raw is None:
-        return False
-
-    parsed = OmegaConf.to_container(raw, resolve=True) if isinstance(raw, DictConfig) else raw
-    if isinstance(parsed, str):
-        parsed = json.loads(parsed)
-    if not isinstance(parsed, Mapping):
-        raise TypeError(f"aux_output_config must be a mapping or JSON object string, got {type(raw).__name__}")
-
-    aux_cfg = dict(parsed)
-    # Keep native inline vLLM AuxOutput configs (e.g. compact_layers only) untouched.
-    if not any(aux_cfg.get(k) is not None for k in ("object_store", "object_store_extra_config", "object_key_prefix")):
-        return False
-
-    rollout = config.actor_rollout_ref.rollout
-    if (
-        rollout.name != "vllm"
-        or not rollout.enable_rollout_routing_replay
-        or not rollout.enable_prefix_caching
-        or rollout.external_kv_cache_invalidation != "salt"
-    ):
-        raise ValueError(
-            "AuxOutput object-store mode requires rollout.name='vllm', "
-            "enable_rollout_routing_replay=True, enable_prefix_caching=True, "
-            "and external_kv_cache_invalidation='salt'"
-        )
-
-    ns = rollout.get("prefix_cache_namespace") or uuid.uuid4().hex
-    prefix = aux_cfg.get("object_key_prefix")
-    if prefix is None:
-        prefix = f"verl-{ns}"
-        aux_cfg["object_key_prefix"] = prefix
-    aux_cfg.setdefault("enable_return_routed_experts", True)
-
-    with open_dict(rollout):
-        rollout.prefix_cache_namespace = ns
-    with open_dict(vllm_kwargs):
-        vllm_kwargs.pop("aux-output-config", None)
-        vllm_kwargs.aux_output_config = json.dumps(aux_cfg)
-    with open_dict(config.transfer_queue):
-        config.transfer_queue.aux_object_store = {
-            "object_store": aux_cfg.get("object_store") or "mooncake",
-            "extra_config": dict(aux_cfg.get("object_store_extra_config") or {}),
-            "object_key_prefix": prefix,
-            "namespace": ns,
-        }
-    return True
-
-
 @ray.remote
 class TaskRunnerV1:
     """V1 TaskRunner for PPO training."""
@@ -261,7 +193,7 @@ class TaskRunnerV1:
             stack.callback(tq.close)
             self.trainer = trainer_cls(config=config)
             if has_aux:
-                stack.callback(self.trainer.cleanup_aux_objects)
+                stack.callback(self.trainer._aux.cleanup, self.trainer)
             stack.callback(self._shutdown_streaming_dataloader)
             stack.callback(_finish_tracking)
 

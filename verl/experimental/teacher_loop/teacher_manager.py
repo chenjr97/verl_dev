@@ -17,7 +17,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.nn import functional as F
 
 from verl.utils.misc.config import omega_conf_to_dataclass
@@ -35,6 +35,9 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 def _get_teacher_sampling_params(
     teacher_model_config: DistillationTeacherModelConfig,
     distillation_loss_config: DistillationLossConfig,
+    *,
+    use_aux: bool = False,
+    cache_salt: Optional[str] = None,
 ) -> dict[str, Any]:
     """Get sampling parameters for teacher model when computing log probabilities for distillation."""
     # Temperature has no effect on prompt_logprobs: the teacher performs a forward pass over
@@ -51,11 +54,14 @@ def _get_teacher_sampling_params(
     num_logprobs = distillation_loss_config.topk if distillation_loss_config.loss_settings.use_topk else 0
     # These params go to every teacher backend; set backend-only fields
     # (e.g. vLLM's `detokenize`) in that backend's server instead.
-    return {
+    params: dict[str, Any] = {
         "max_tokens": 1,
         "temperature": 1.0,
-        "prompt_logprobs": num_logprobs,
+        "prompt_logprobs": None if use_aux else num_logprobs,
     }
+    if cache_salt is not None:
+        params["cache_salt"] = cache_salt
+    return params
 
 
 def _pad_teacher_outputs(
@@ -97,6 +103,9 @@ class AsyncTeacherLLMServerManager:
                 f"do not match teacher routing keys {sorted(expected)}."
             )
         self.teacher_client: dict[str, LLMServerClient] = teacher_client
+        aux = OmegaConf.select(config, "transfer_queue.aux_object_store")
+        self.use_aux_topk: bool = bool(aux is not None and aux.get("teacher_topk"))
+        self.aux_namespace: Optional[str] = str(aux.namespace) if self.use_aux_topk else None
 
     def _resolve_teacher_key(self, routing_key: Optional[str]) -> str:
         if len(self.teacher_model_configs) == 1:
@@ -121,25 +130,37 @@ class AsyncTeacherLLMServerManager:
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
         mm_processor_output: Optional[list[dict[str, Any]]] = None,
         routing_key: Optional[str] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        global_steps: Optional[int] = None,
+    ) -> dict[str, Any]:
         """Compute teacher log probabilities for a single unpadded sequence."""
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]
         client = self.teacher_client[teacher_key]
+        cache_salt = None
+        if self.use_aux_topk:
+            assert global_steps is not None
+            cache_salt = f"{self.aux_namespace}:{int(global_steps) - 1}"
         teacher_output = await client.generate(
             request_id=uuid4().hex,
             prompt_ids=sequence_ids,
-            sampling_params=_get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config),
+            sampling_params=_get_teacher_sampling_params(
+                teacher_model_config,
+                self.distillation_loss_config,
+                use_aux=self.use_aux_topk,
+                cache_salt=cache_salt,
+            ),
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
             audio_data=multi_modal_data.get("audios"),
             mm_processor_output=mm_processor_output,
             mm_processor_kwargs=mm_processor_kwargs,
         )
+        if self.use_aux_topk:
+            return {"teacher_aux_objects": teacher_output.aux_objects}
         # Shapes: # S, (1 or K), where S is the response length, K is either 1 or topk depending on
         # the distillation loss settings.
         teacher_ids = torch.tensor(teacher_output.extra_fields["prompt_ids"], dtype=torch.int32)
         teacher_logprobs = torch.tensor(teacher_output.extra_fields["prompt_logprobs"])
         assert teacher_ids.shape[0] == teacher_logprobs.shape[0] == len(sequence_ids)
-        return teacher_ids, teacher_logprobs
+        return {"teacher_ids": teacher_ids, "teacher_logprobs": teacher_logprobs}

@@ -31,6 +31,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
+from verl.utils.aux_output import stitch_aux_spans
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
@@ -42,7 +43,6 @@ from verl.workers.rollout.replica import (
     collect_rollout_pool_targets,
     finish_replicas_after_drain,
     get_rollout_replica_class,
-    stitch_aux_spans,
 )
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
 
