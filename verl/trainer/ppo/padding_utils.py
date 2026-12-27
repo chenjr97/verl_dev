@@ -36,7 +36,7 @@ except ImportError:
 
 from verl.trainer.ppo.score_centering import dummy_rollout_topk
 from verl.utils.tensor.model import compute_position_id_with_mask
-from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict, unwrap_non_tensor_data
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +155,12 @@ def construct_minimal_padding_template(
         template_sample["routed_experts"] = routed_experts
     else:
         template_sample.pop("routed_experts", None)
+    aux_ref_cls = getattr(tq, "AuxRef", None)
+    if aux_ref_cls is not None:
+        for key, value in list(template_sample.items()):
+            raw = unwrap_non_tensor_data(value)
+            if isinstance(raw, aux_ref_cls):
+                template_sample[key] = raw.zero_like(sequence_length)
 
     # Padding flag is deployed to protect metrics calculation (e.g. response length, score, reward).
     template_tag.update(
@@ -182,7 +188,8 @@ def append_padding_samples(
     # Take the first trajectory as the metadata template for padding data.
     source_idx = 0
     source_key = batch.keys[source_idx]
-    source_td = tq.kv_batch_get(keys=[source_key], partition_id=batch.partition_id)[0]
+    raw_kw = {"resolve_aux": False} if hasattr(tq, "AuxRef") else {}
+    source_td = tq.kv_batch_get(keys=[source_key], partition_id=batch.partition_id, **raw_kw)[0]
 
     # Construct the aligned padding template
     template_sample, template_tag = construct_minimal_padding_template(source_td, batch.tags[source_idx], eos_token_id)
