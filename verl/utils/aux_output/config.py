@@ -17,6 +17,7 @@ import re
 import uuid
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import quote
 
 from omegaconf import DictConfig, OmegaConf, open_dict
 
@@ -149,11 +150,13 @@ def normalize_aux_output_config(config: DictConfig) -> bool:
     if len(set(prefixes)) != len(prefixes):
         raise ValueError(f"Duplicate AuxOutput object_key_prefix across student/teacher roles: {prefixes}")
 
+    restore_key_prefix = f"{prefixes[0]}/{quote(f'{ns}:ckpt:', safe='')}"
     with open_dict(config.transfer_queue):
         config.transfer_queue.aux_object_store = {
             "object_store": store_name,
             "extra_config": dict(store_extra),
             "object_key_prefixes": prefixes,
+            "restore_key_prefix": restore_key_prefix,
             "namespace": ns,
             "routed_experts": student_has_obj,
             "teacher_topk": teacher_aux_enabled,

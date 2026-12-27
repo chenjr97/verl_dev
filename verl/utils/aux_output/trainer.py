@@ -67,20 +67,23 @@ def reclaim_aux_prefixes(prefixes: list[str]) -> None:
 
 
 class AuxTrainerState:
-    """Trainer-side watermark tracking and shutdown draining for AuxOutput."""
+    """Trainer-side watermark tracking, checkpoint prefix GC, and shutdown draining for AuxOutput."""
 
     def __init__(
         self,
         roots: tuple[str, ...],
         namespace: str,
+        restore_prefix: str,
         *,
         teacher_topk: bool,
     ) -> None:
         self.roots = roots
         self.namespace = namespace
+        self.restore_prefix = restore_prefix
         self.teacher_topk = teacher_topk
         self.dispatch_floor: dict[int, int | None] = {}
         self.v_cleaned: int = -1
+        self.ckpt_pending_gc: bool = False
 
     @classmethod
     def from_config(cls, config: DictConfig) -> AuxTrainerState | None:
@@ -90,6 +93,7 @@ class AuxTrainerState:
         return cls(
             roots=tuple(aux.object_key_prefixes),
             namespace=str(aux.namespace),
+            restore_prefix=str(aux.restore_key_prefix),
             teacher_topk=bool(aux.teacher_topk),
         )
 
@@ -98,6 +102,7 @@ class AuxTrainerState:
 
     def on_load_checkpoint(self, global_steps: int) -> None:
         self.v_cleaned = global_steps - 1
+        self.ckpt_pending_gc = True
 
     def maybe_reclaim(self, trainer: PPOTrainer) -> None:
         if trainer.trainer_mode == "sync" and not trainer.config.actor_rollout_ref.rollout.free_cache_engine:
@@ -109,18 +114,26 @@ class AuxTrainerState:
 
         items = (tq.kv_list("train") or {}).get("train", {})
         watermark = aux_watermark(items, v_engine, self.dispatch_floor)
-        if watermark is None or watermark <= self.v_cleaned + 1:
+        if watermark is None:
+            return
+        if not self.ckpt_pending_gc and watermark <= self.v_cleaned + 1:
             return
 
         from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
 
-        prefixes = [
-            aux_salt_prefix(root, f"{self.namespace}:{v}")
-            for root in self.roots
-            for v in range(self.v_cleaned + 1, watermark)
-        ]
+        prefixes: list[str] = []
+        if self.ckpt_pending_gc:
+            prefixes.append(self.restore_prefix)
+        if watermark > self.v_cleaned + 1:
+            prefixes.extend(
+                aux_salt_prefix(root, f"{self.namespace}:{v}")
+                for root in self.roots
+                for v in range(self.v_cleaned + 1, watermark)
+            )
         trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, prefixes)
-        self.v_cleaned = watermark - 1
+        self.ckpt_pending_gc = False
+        if watermark > self.v_cleaned + 1:
+            self.v_cleaned = watermark - 1
 
     def cleanup(self, trainer: PPOTrainer) -> None:
         """Drain rollout and active Aux teacher servers, then reclaim job-scoped auxiliary objects."""

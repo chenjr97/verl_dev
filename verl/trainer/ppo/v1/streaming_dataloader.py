@@ -897,7 +897,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
             tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
             if os.path.exists(tq_path):
                 tq.load_checkpoint(tq_path)
-                self._check_unrecoverable_aux_trajectories(partition_id="train", checkpoint_path=tq_path)
             else:
                 logger.warning(
                     f"Skipping TransferQueue restore because {tq_path} does not exist; "
@@ -1202,40 +1201,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
     # ------------------------------------------------------------------ #
     # In-flight checkpoint recovery
     # ------------------------------------------------------------------ #
-
-    @staticmethod
-    def _check_unrecoverable_aux_trajectories(partition_id: str = "train", checkpoint_path: str | None = None) -> None:
-        """Fail fast when a loaded snapshot retains trajectories backed by external '__aux__' objects."""
-        items = (tq.kv_list(partition_id) or {}).get(partition_id, {})
-        retained_keys: list[str] = []
-        for key, tag in items.items():
-            if tq_schema.is_prompt_tag(tag) or tq_schema.is_session_tag(tag):
-                continue
-            if (parsed := tq_schema.parse_trajectory_key(key)) is None:
-                continue
-            uid, session_id, _ = parsed
-            prompt_tag = items.get(uid, {})
-            if not tq_schema.is_prompt_tag(prompt_tag):
-                continue
-            status = prompt_tag.get("status")
-            session_tag = items.get(tq_schema.session_key(uid, session_id), {})
-            if status == tq_schema.PROMPT_FINISHED or (
-                status in tq_schema.PROMPT_INFLIGHT_STATUSES
-                and tq_schema.is_session_tag(session_tag)
-                and session_tag.get("status") == tq_schema.SESSION_FINISHED
-            ):
-                retained_keys.append(key)
-
-        if not retained_keys:
-            return
-        described = tq.kv_describe(keys=retained_keys, partition_id=partition_id)
-        aux_keys = [key for key in retained_keys if "__aux__" in described.get(key, {}).get("fields", ())]
-        if aux_keys:
-            source = f"TransferQueue checkpoint {checkpoint_path!r}" if checkpoint_path else "TransferQueue snapshot"
-            raise RuntimeError(
-                f"Cannot resume from {source}: {len(aux_keys)} retained trajectory key(s) depend on external "
-                f"'__aux__' objects, which are not persisted across runs (sample keys: {aux_keys[:5]})."
-            )
 
     def _reissue_inflight_prompts(self, partition_id: str = "train") -> int:
         """Pack completed sessions at the tail and re-dispatch only missing sessions."""

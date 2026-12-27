@@ -1273,7 +1273,7 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
     trainer.trainer_mode, trainer.current_mode = "separate_async", HybridEngineMode.TRAINER
     trainer.standalone_checkpoint_manager._applied_global_steps = 6
     trainer._aux = AuxTrainerState.from_config(dual_cfg)
-    trainer._aux.v_cleaned = 5
+    trainer._aux.on_load_checkpoint(6)
     trainer._aux.dispatch_floor = {7: 6}
 
     assert trainer._get_sampleable_count(8) == 0
@@ -1289,10 +1289,17 @@ def test_aux_config_normalization_and_gc_watermark(monkeypatch):
     )
 
     p8 = {"is_prompt": True, "status": "running", "global_steps": 8}
+    monkeypatch.setattr(
+        tq, "kv_list", lambda _pid=None: {"train": {"old_0_0": {"status": "success", "global_steps": 5}, "p8": p8}}
+    )
+    trainer._aux.maybe_reclaim(trainer)
+    assert trainer.events == [] and trainer._aux.ckpt_pending_gc
+
     monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {"p8": p8}})
     trainer._aux.maybe_reclaim(trainer)
-    assert trainer.events == []
+    assert trainer.events == [f"verl-{ns}/{ns}%3Ackpt%3A"] and not trainer._aux.ckpt_pending_gc
 
+    trainer.events.clear()
     monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {}})
     trainer._aux.maybe_reclaim(trainer)
     assert trainer.events == [f"verl-{ns}/{ns}%3A6/", f"verl-opd-default-{ns}/{ns}%3A6/"]
