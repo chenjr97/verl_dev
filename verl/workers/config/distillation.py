@@ -27,14 +27,14 @@ __all__ = [
     "DistillationLossConfig",
     "DistillationTeacherModelConfig",
     "DistillationConfig",
-    "iter_active_teacher_configs",
+    "get_active_teacher_configs",
 ]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
-def iter_active_teacher_configs(teacher_models: Mapping[str, Any]) -> list[tuple[str | None, Any]]:
+def get_active_teacher_configs(teacher_models: Mapping[str, Any]) -> list[tuple[str | None, Any]]:
     """Return ``(key, teacher_cfg)`` for each active entry in ``distillation.teacher_models``."""
     assert "teacher_model" in teacher_models
     if len(teacher_models) == 1:
@@ -328,10 +328,10 @@ class DistillationConfig(BaseConfig):
             )
 
     def _resolve_teacher_models(self) -> dict[str, DistillationTeacherModelConfig]:
-        active_entries = iter_active_teacher_configs(self.teacher_models)
+        active_entries = get_active_teacher_configs(self.teacher_models)
         if len(self.teacher_models) == 1:
             # Single teacher occupies the entire teacher resource pool.
-            _, teacher_model = active_entries[0]
+            teacher_model = self.teacher_models["teacher_model"]
             inference = teacher_model.inference
             per_replica = (
                 inference.tensor_model_parallel_size

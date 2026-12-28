@@ -12,24 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .config import normalize_aux_output_config
-from .lifecycle import AuxTrainerState, aux_watermark, reclaim_aux_prefixes
-from .rollout import (
-    AuxSpan,
-    clip_aux_spans,
-    pack_agent_aux_refs,
-    stitch_aux_spans,
-    validate_tq_aux_fields,
-)
+from .config import AuxOutputConfig, configure_aux_object_store
+from .lifecycle import AuxTrainerState
+from .rollout import AuxSpan, clip_aux_spans, pack_agent_aux_refs, stitch_aux_spans
 
 __all__ = [
+    "AuxOutputConfig",
     "AuxSpan",
     "AuxTrainerState",
-    "aux_watermark",
     "clip_aux_spans",
-    "normalize_aux_output_config",
+    "configure_aux_object_store",
     "pack_agent_aux_refs",
-    "reclaim_aux_prefixes",
     "stitch_aux_spans",
-    "validate_tq_aux_fields",
 ]

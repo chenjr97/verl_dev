@@ -966,6 +966,11 @@ distillation:
   teacher_key: data_source
 transfer_queue:
   enable: false
+  aux_output:
+    routed_experts: false
+    teacher_topk: false
+    object_store: mooncake
+    extra_config: {}
   backend:
     storage_backend: SimpleStorage
     SimpleStorage:

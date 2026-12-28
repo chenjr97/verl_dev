@@ -32,7 +32,7 @@ from verl.experimental.agent_loop import (
     get_trajectory_info,
 )
 from verl.trainer.ppo.v1 import tq_schema
-from verl.utils.aux_output import validate_tq_aux_fields
+from verl.utils.aux_output import AuxOutputConfig, pack_agent_aux_refs
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
@@ -58,6 +58,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         tq.init()
+        self.aux_output = AuxOutputConfig.from_config(self.config)
         self.background_tasks = set()
 
     async def generate_sequences(self, batch: TensorDict) -> None:
@@ -272,7 +273,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 }
             )
 
-        validate_tq_aux_fields(self.config, fields, uid=uid, session_id=session_id, validate=validate)
+            pack_agent_aux_refs(field, self.aux_output, uid=uid, session_id=session_id, validate=validate)
 
         await tq.async_kv_batch_put(
             keys=keys,

@@ -31,7 +31,7 @@ from verl.trainer.constants_ppo import (
 )
 from verl.trainer.ppo.utils import need_critic, need_reference_policy
 from verl.trainer.utils.config import validate_config
-from verl.utils.aux_output import normalize_aux_output_config
+from verl.utils.aux_output import configure_aux_object_store
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.logger import configure_verl_logging
 
@@ -177,11 +177,11 @@ class TaskRunnerV1:
         config.transfer_queue.enable = True
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
-        has_aux = normalize_aux_output_config(config)
+        tq_config, aux_state = configure_aux_object_store(config)
         self.config = config
 
         # initialize transfer queue
-        tq.init(config.transfer_queue)
+        tq.init(tq_config)
         succeeded = False
 
         def _finish_tracking():
@@ -190,10 +190,12 @@ class TaskRunnerV1:
                 tracking.finish(exit_code=0 if succeeded else 1)
 
         with ExitStack() as stack:
+            # Callbacks run in reverse: stop the dataloader, then reclaim aux objects, then close TQ.
             stack.callback(tq.close)
             self.trainer = trainer_cls(config=config)
-            if has_aux:
-                stack.callback(self.trainer._aux.cleanup, self.trainer)
+            if aux_state is not None:
+                self.trainer.aux_state = aux_state
+                stack.callback(aux_state.cleanup, self.trainer)
             stack.callback(self._shutdown_streaming_dataloader)
             stack.callback(_finish_tracking)
 

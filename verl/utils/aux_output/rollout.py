@@ -14,15 +14,13 @@
 
 from typing import Any
 
-from omegaconf import DictConfig
+from .config import AuxOutputConfig
 
 # (object_key, start_token, end_token)
 AuxSpan = tuple[str, int, int]
 
 
-def clip_aux_spans(spans: list[AuxSpan] | None, end: int, start: int = 0) -> list[AuxSpan] | None:
-    if spans is None:
-        return None
+def clip_aux_spans(spans: list[AuxSpan], end: int, start: int = 0) -> list[AuxSpan]:
     clipped: list[AuxSpan] = []
     for object_key, span_start, span_end in spans:
         if span_start >= end:
@@ -33,9 +31,7 @@ def clip_aux_spans(spans: list[AuxSpan] | None, end: int, start: int = 0) -> lis
     return clipped
 
 
-def stitch_aux_spans(previous: list[AuxSpan] | None, incoming: list[AuxSpan] | None) -> list[AuxSpan] | None:
-    if not incoming:
-        return previous
+def stitch_aux_spans(previous: list[AuxSpan] | None, incoming: list[AuxSpan]) -> list[AuxSpan]:
     if not previous:
         return list(incoming)
 
@@ -47,40 +43,32 @@ def stitch_aux_spans(previous: list[AuxSpan] | None, incoming: list[AuxSpan] | N
     return stitched
 
 
-def pack_agent_aux_refs(output: dict[str, Any], extra_fields: dict[str, Any]) -> None:
-    """Pack rollout and teacher auxiliary object spans into TransferQueue AuxRef slots."""
-    aux_objects = output.pop("aux_objects", None)
-    teacher_aux_objects = extra_fields.pop("teacher_aux_objects", None)
-    if not aux_objects and teacher_aux_objects is None:
-        return
-
-    import transfer_queue as tq
-
-    prompt_len = output["prompts"].size(0)
-    total_length = prompt_len + output["responses"].size(0)
-    if aux_objects:
-        output["__aux__"] = tq.AuxRef.from_spans(clip_aux_spans(aux_objects, total_length), seq_len=total_length)
-    if teacher_aux_objects is not None:
-        teacher_spans = clip_aux_spans(teacher_aux_objects, end=total_length - 1, start=max(prompt_len - 1, 0))
-        output["__aux_teacher__"] = tq.AuxRef.from_spans(teacher_spans, seq_len=total_length)
-
-
-def validate_tq_aux_fields(
-    config: DictConfig,
-    fields: list[dict[str, Any]],
+def pack_agent_aux_refs(
+    field: dict[str, Any],
+    aux_output: AuxOutputConfig,
     *,
     uid: str,
     session_id: int,
     validate: bool,
 ) -> None:
-    aux_store_cfg = config.transfer_queue.get("aux_object_store")
-    if aux_store_cfg is None:
-        return
-    if aux_store_cfg["routed_experts"]:
-        assert all("__aux__" in field for field in fields), (
-            f"Missing auxiliary routing '__aux__' in session {uid}_{session_id}"
-        )
-    if aux_store_cfg["teacher_topk"] and not validate:
-        assert all("__aux_teacher__" in field for field in fields), (
-            f"Missing auxiliary teacher output '__aux_teacher__' in session {uid}_{session_id}"
+    """Replace one trajectory's object spans with TQ references and check the required slots."""
+    import transfer_queue as tq
+
+    aux_objects = field.pop("aux_objects", None)
+    teacher_aux_objects = field["extra_fields"].pop("teacher_aux_objects", None)
+    if aux_objects or teacher_aux_objects is not None:
+        prompt_len = field["prompts"].size(0)
+        total_length = prompt_len + field["responses"].size(0)
+        if aux_objects:
+            field[tq.AUX_SLOT] = tq.AuxRef.from_spans(clip_aux_spans(aux_objects, total_length), seq_len=total_length)
+        if teacher_aux_objects is not None:
+            # Each response token is predicted by the preceding input row.
+            teacher_spans = clip_aux_spans(teacher_aux_objects, end=total_length - 1, start=max(prompt_len - 1, 0))
+            field[tq.AUX_TEACHER_SLOT] = tq.AuxRef.from_spans(teacher_spans, seq_len=total_length)
+
+    if aux_output.routed_experts:
+        assert tq.AUX_SLOT in field, f"Missing auxiliary routing {tq.AUX_SLOT!r} in session {uid}_{session_id}"
+    if aux_output.teacher_topk and not validate:
+        assert tq.AUX_TEACHER_SLOT in field, (
+            f"Missing auxiliary teacher output {tq.AUX_TEACHER_SLOT!r} in session {uid}_{session_id}"
         )

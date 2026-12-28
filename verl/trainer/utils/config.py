@@ -132,6 +132,7 @@ def validate_config(
         use_critic (bool): is critic needed
     """
     from verl.trainer.ppo.utils import validate_minibatching_config
+    from verl.utils.aux_output import AuxOutputConfig
 
     validate_minibatching_config(config)
     n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
@@ -169,6 +170,7 @@ def validate_config(
     # Actor validation done in ActorConfig.__post_init__ and validate()
     actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
+    AuxOutputConfig.from_config(config).validate(config)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
     _validate_triage_config(config)

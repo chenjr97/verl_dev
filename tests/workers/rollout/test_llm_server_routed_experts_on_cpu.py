@@ -134,26 +134,20 @@ async def test_async_client_sets_global_steps_bounds_for_empty_completed_respons
 async def test_resume_appends_only_newly_generated_routing(monkeypatch, backend):
     """Two resumes: each attempt re-sends the accumulated prompt and returns routing for
     prompt + response, so only the tail matching the fresh tokens may be appended."""
-    d1, d2 = "verl-ns/ns%3A1/", "verl-ns/ns%3A2/"
-    h0, h1, h2 = "aa" * 32, "bb" * 32, "cc" * 32
-    use_aux = backend == "vllm"
     segments = [
         TokenOutput(
             token_ids=[101, 102],
             routed_experts=_routing([10, 11, 12, 13, 14], backend),
-            aux_objects=[(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5)] if use_aux else None,
             stop_reason="aborted",
         ),
         TokenOutput(
             token_ids=[103],
             routed_experts=_routing([20, 21, 22, 23, 24, 25], backend),
-            aux_objects=[(d2 + h1, 0, 6)] if use_aux else None,
             stop_reason="aborted",
         ),
         TokenOutput(
             token_ids=[104, 105],
             routed_experts=_routing([30, 31, 32, 33, 34, 35, 36, 37], backend),
-            aux_objects=[(d2 + h2, 0, 8)] if use_aux else None,
             stop_reason="completed",
         ),
     ]
@@ -170,25 +164,23 @@ async def test_resume_appends_only_newly_generated_routing(monkeypatch, backend)
     # First attempt contributes all 5 of its rows; later attempts only their generated tail.
     assert _markers(output.routed_experts) == [10, 11, 12, 13, 14, 25, 36, 37]
     assert output.routed_experts.shape == (8, LAYERS, TOPK)
-    if use_aux:
-        import transfer_queue as tq
 
-        from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
-        from verl.utils.aux_output import clip_aux_spans
 
-        assert output.aux_objects == [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5), (d2 + h1, 5, 6), (d2 + h2, 6, 8)]
-        assert clip_aux_spans(output.aux_objects, 5, start=2) == [(d1 + h0, 2, 3), (d1 + "tail-1", 3, 5)]
-        if hasattr(tq, "AuxRef"):
-            as_dict = AgentLoopOutput(
-                prompt_ids=[1, 2, 3],
-                response_ids=[101, 102, 103],
-                response_mask=[1, 1, 1],
-                aux_objects=output.aux_objects,
-                extra_fields={"teacher_aux_objects": [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 6)]},
-                metrics=AgentLoopMetrics(),
-            ).as_dict()
-            assert as_dict["__aux__"].to_spans() == [(d1 + h0, 0, 3), (d1 + "tail-1", 3, 5), (d2 + h1, 5, 6)]
-            assert as_dict["__aux_teacher__"].to_spans() == [(d1 + h0, 2, 3), (d1 + "tail-1", 3, 5)]
+@pytest.mark.asyncio
+async def test_resume_keeps_external_routes_across_weight_versions(monkeypatch):
+    first = [("v1/aa", 0, 3), ("v1/tail-1", 3, 5)]
+    segments = [
+        TokenOutput(token_ids=[101, 102], aux_objects=first, stop_reason="aborted"),
+        TokenOutput(token_ids=[103], aux_objects=[("v2/bb", 0, 6)], stop_reason="aborted"),
+        TokenOutput(token_ids=[104, 105], aux_objects=[("v2/cc", 0, 8)], stop_reason="completed"),
+    ]
+    prompts_seen = _install_segments(monkeypatch, segments)
+    output = await _client().generate(request_id="req-0", prompt_ids=[1, 2, 3], sampling_params={})
+
+    assert prompts_seen == [[1, 2, 3], [1, 2, 3, 101, 102], [1, 2, 3, 101, 102, 103]]
+    assert output.token_ids == [101, 102, 103, 104, 105]
+    assert output.routed_experts is None
+    assert output.aux_objects == [*first, ("v2/bb", 5, 6), ("v2/cc", 6, 8)]
 
 
 @pytest.mark.asyncio

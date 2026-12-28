@@ -20,7 +20,6 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import ray
-from omegaconf import DictConfig, OmegaConf
 
 if TYPE_CHECKING:
     from verl.trainer.ppo.v1.trainer_base import PPOTrainer
@@ -75,7 +74,7 @@ class AuxTrainerState:
         namespace: str,
         restore_prefix: str,
         *,
-        routed_experts: bool = True,
+        routed_experts: bool,
         teacher_topk: bool,
     ) -> None:
         self.roots = roots
@@ -86,19 +85,6 @@ class AuxTrainerState:
         self.dispatch_floor: dict[int, int | None] = {}
         self.last_cleaned_version: int = -1
         self.pending_restore_gc: bool = False
-
-    @classmethod
-    def from_config(cls, config: DictConfig) -> AuxTrainerState | None:
-        aux_store_cfg = OmegaConf.select(config, "transfer_queue.aux_object_store")
-        if aux_store_cfg is None:
-            return None
-        return cls(
-            roots=tuple(aux_store_cfg.object_key_prefixes),
-            namespace=str(aux_store_cfg.namespace),
-            restore_prefix=str(aux_store_cfg.restore_key_prefix),
-            routed_experts=bool(aux_store_cfg.routed_experts),
-            teacher_topk=bool(aux_store_cfg.teacher_topk),
-        )
 
     def record_dispatch_floor(self, step: int, engine_version: int | None) -> None:
         self.dispatch_floor.setdefault(step, engine_version)

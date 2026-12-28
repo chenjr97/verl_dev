@@ -48,7 +48,7 @@ from transformers import AutoProcessor, AutoTokenizer
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
-from verl.utils.aux_output import AuxSpan, pack_agent_aux_refs
+from verl.utils.aux_output import AuxSpan
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
 from verl.utils.logger.rollout_trace import (
@@ -154,7 +154,6 @@ class AgentLoopOutput(BaseModel):
         # Mutating a default dict does not add the field to Pydantic's fields-set,
         # so model_dump(exclude_unset=True) can omit populated extra fields.
         extra_fields = output.setdefault("extra_fields", self.extra_fields.copy())
-        pack_agent_aux_refs(output, extra_fields)
         teacher_ids, teacher_logprobs = (
             extra_fields.pop("teacher_ids", None),
             extra_fields.pop("teacher_logprobs", None),

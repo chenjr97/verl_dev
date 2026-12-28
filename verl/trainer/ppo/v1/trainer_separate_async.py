@@ -287,8 +287,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         ]
 
     def _get_sampleable_count(self, global_steps: int) -> int:
-        if self._aux is not None:
-            self._aux.record_dispatch_floor(global_steps, self._aux_engine_version())
+        if self.aux_state is not None:
+            self.aux_state.record_dispatch_floor(global_steps, self._aux_engine_version())
         return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
 
     def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:

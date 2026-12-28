@@ -140,7 +140,7 @@ class PPOTrainer(ABC):
         config: DictConfig from yaml config file.
     """
 
-    _aux: AuxTrainerState | None = None
+    aux_state: AuxTrainerState | None = None
     actor_rollout_wg = None
     llm_server_manager = None
     checkpoint_manager = None
@@ -176,7 +176,6 @@ class PPOTrainer(ABC):
         )
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
-        self._aux = AuxTrainerState.from_config(self.config)
 
     def _aux_engine_version(self) -> int | None:
         return self.checkpoint_manager._applied_global_steps if self.checkpoint_manager is not None else None
@@ -562,8 +561,8 @@ class PPOTrainer(ABC):
         # we start from step 1
         self.global_steps += 1
         SkipManager.set_step(self.global_steps)
-        if self._aux is not None:
-            self._aux.record_dispatch_floor(self.global_steps, self._aux_engine_version())
+        if self.aux_state is not None:
+            self.aux_state.record_dispatch_floor(self.global_steps, self._aux_engine_version())
         resume_metrics = ray.get(
             self.streaming_dataloader.load_checkpoint.remote(
                 self._resume_checkpoint_dir,
@@ -595,8 +594,8 @@ class PPOTrainer(ABC):
 
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
-                if self._aux is not None:
-                    self._aux.record_dispatch_floor(self.global_steps, self._aux_engine_version())
+                if self.aux_state is not None:
+                    self.aux_state.record_dispatch_floor(self.global_steps, self._aux_engine_version())
                 self.on_step_begin()
 
                 self._start_profiling()
@@ -628,8 +627,8 @@ class PPOTrainer(ABC):
                     # and rank/step selection active until the update has completed.
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
-                    if self._aux is not None:
-                        self._aux.maybe_reclaim(self, batch.partition_id)
+                    if self.aux_state is not None:
+                        self.aux_state.maybe_reclaim(self, batch.partition_id)
                 finally:
                     self._stop_profiling()
 
@@ -1082,8 +1081,8 @@ class PPOTrainer(ABC):
 
         # set global step
         self.global_steps = int(global_step_folder.split("global_step_")[-1])
-        if self._aux is not None:
-            self._aux.on_load_checkpoint(self.global_steps)
+        if self.aux_state is not None:
+            self.aux_state.on_load_checkpoint(self.global_steps)
         logger.info(f"Resuming from {global_step_folder}, setting global step to {self.global_steps}")
 
         # 2. load actor checkpoint
