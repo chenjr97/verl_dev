@@ -88,10 +88,11 @@ class TestHybridReplicasDisabled:
 
     def test_on_init_end_skips_hybrid_weight_update(self):
         trainer = _make_trainer(enable_hybrid_replicas=False)
-        trainer.global_steps = 1
+        trainer.global_steps = 0
         trainer.standalone_checkpoint_manager = MagicMock()
         trainer.on_init_end()
-        trainer.standalone_checkpoint_manager.update_weights.assert_called_once()
+        trainer.standalone_checkpoint_manager.update_weights.assert_called_once_with(0)
+        trainer.standalone_checkpoint_manager.wait_for_weight_update.assert_called_once()
         trainer.checkpoint_manager.update_weights.assert_not_called()
 
 

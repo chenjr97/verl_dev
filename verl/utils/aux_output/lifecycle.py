@@ -31,12 +31,7 @@ def reclaim_aux_prefixes(prefixes: list[str]) -> None:
     """Remove retired auxiliary-output prefixes from the configured external object store on rank 0."""
     import transfer_queue as tq
 
-    from verl.utils.misc import transferqueue_utils as bridge
-
-    if not bridge.TQ_INITIALIZED:
-        tq.init()
-        bridge.TQ_INITIALIZED = True
-    store = tq.get_client().get_aux_store()
+    store = tq.get_aux_store()
     for prefix in prefixes:
         store.remove_prefix(prefix)
 
@@ -58,21 +53,12 @@ class AuxTrainerState:
         self.restore_prefix = restore_prefix
         self.routed_experts = routed_experts
         self.teacher_topk = teacher_topk
-        self.dispatch_floor: dict[int, int | None] = {}
-        self.last_cleaned_version: int = -1
+        self.next_clean_version = 0
         # Rows restored from this step's checkpoint reference objects under restore_prefix.
         self.resume_step: int | None = None
 
-    def record_dispatch_floor(self, step: int, engine_version: int | None) -> None:
-        """Record the engine version before the streaming dataloader may stamp prompts with ``step``.
-
-        Every train RPC passing ``step`` to the dataloader must call this first, so the floor never exceeds
-        the version of any object a ``step`` row references. Only the first record of a step counts.
-        """
-        self.dispatch_floor.setdefault(step, engine_version)
-
     def on_load_checkpoint(self, global_steps: int) -> None:
-        self.last_cleaned_version = global_steps - 1
+        self.next_clean_version = global_steps
         self.resume_step = global_steps
 
     def _flush_sync_writers(self, trainer: PPOTrainer) -> None:
@@ -96,45 +82,56 @@ class AuxTrainerState:
         if handles:
             ray.get([handle.flush_aux_output.remote() for handle in handles])
 
-    def maybe_reclaim(self, trainer: PPOTrainer, partition_id: str = "train") -> None:
-        engine_version = trainer._aux_engine_version()
-        if engine_version is None:
-            return
+    def _get_reclaim_watermark(self, trainer: PPOTrainer, partition_id: str) -> int | None:
+        """Return the first version to retain, or None to skip reclamation for this step."""
+        watermark = trainer._aux_engine_version()
+        if watermark is None:
+            return None
+
         import transfer_queue as tq
 
         from verl.trainer.ppo.v1 import tq_schema
 
-        # Steps of alive trajectories and in-flight prompts, i.e. every row that may still reference aux objects.
-        live_steps = [
-            tag.get("global_steps")
-            for tag in (tq.kv_list(partition_id) or {}).get(partition_id, {}).values()
-            if not tq_schema.is_session_tag(tag)
-            and not (tq_schema.is_prompt_tag(tag) and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES)
-        ]
-        floors = [self.dispatch_floor.get(step) for step in live_steps]
-        if None in floors:
-            return
-        watermark = min([engine_version, *floors])
-        reclaim_restore = self.resume_step is not None and all(step > self.resume_step for step in live_steps)
-        next_clean_version = self.last_cleaned_version + 1
-        if not reclaim_restore and watermark <= next_clean_version:
+        version_lag = 1
+        if trainer.trainer_mode == "separate_async":
+            # Hybrid switching can refill the next step before the current weight update.
+            if trainer.hybrid_rollout_config.enable_switch:
+                version_lag += 1
+            # Each publish waits for the previous commit, so at most one update is outstanding.
+            if trainer.standalone_checkpoint_manager.backend_cls.support_publish_weights:
+                version_lag += 1
+
+        for tag in (tq.kv_list(partition_id) or {}).get(partition_id, {}).values():
+            if tq_schema.is_session_tag(tag):
+                continue
+            if tq_schema.is_prompt_tag(tag) and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES:
+                continue
+            step = tag.get("global_steps")
+            if step is None or (self.resume_step is not None and step <= self.resume_step):
+                return None
+            watermark = min(watermark, step - version_lag)
+        return watermark
+
+    def maybe_reclaim(self, trainer: PPOTrainer, partition_id: str = "train") -> None:
+        watermark = self._get_reclaim_watermark(trainer, partition_id)
+        if watermark is None:
             return
 
         from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
 
-        prefixes = [self.restore_prefix] if reclaim_restore else []
-        if watermark > next_clean_version:
-            prefixes.extend(
-                aux_salt_prefix(root, f"{self.namespace}:{version}")
-                for root in self.roots
-                for version in range(next_clean_version, watermark)
-            )
+        prefixes = [self.restore_prefix] if self.resume_step is not None else []
+        prefixes.extend(
+            aux_salt_prefix(root, f"{self.namespace}:{version}")
+            for root in self.roots
+            for version in range(self.next_clean_version, watermark)
+        )
+        if not prefixes:
+            return
+
         self._flush_sync_writers(trainer)
         trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, prefixes)
-        if reclaim_restore:
-            self.resume_step = None
-        if watermark > next_clean_version:
-            self.last_cleaned_version = watermark - 1
+        self.resume_step = None
+        self.next_clean_version = max(self.next_clean_version, watermark)
 
     def cleanup(self, trainer: PPOTrainer) -> None:
         """Drain rollout and active Aux teacher servers, then reclaim job-scoped auxiliary objects."""

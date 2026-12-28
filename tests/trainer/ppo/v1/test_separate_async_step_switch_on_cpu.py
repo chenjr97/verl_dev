@@ -53,6 +53,7 @@ class _RecordingCheckpointManager:
         self.abort_calls = 0
         self.abort_reject_requests: list[bool] = []
         self.sleep_calls = 0
+        self.backend_cls = SimpleNamespace(support_publish_weights=False)
         self._applied_global_steps: int | None = None
 
     def update_weights(self, global_steps: int):
@@ -1203,205 +1204,106 @@ def _record_aux_gc(monkeypatch, trainer):
 
     import transfer_queue as tq
 
-    store = SimpleNamespace(aux_salt_prefix=lambda root, salt: f"{root}/{quote(salt, safe='')}/")
-    monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", store)
+    from verl.utils.aux_output import AuxTrainerState
+
+    object_store = SimpleNamespace(aux_salt_prefix=lambda root, salt: f"{root}/{quote(salt, safe='')}/")
+    monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", object_store)
+    store = SimpleNamespace(remove_prefix=trainer.events.append)
+    monkeypatch.setattr(tq, "get_aux_store", lambda: store, raising=False)
     live_rows = {}
     monkeypatch.setattr(tq, "kv_list", lambda partition_id: {partition_id: live_rows})
-    trainer.actor_rollout_wg = SimpleNamespace(
-        execute_func_rank_zero=lambda fn, prefixes: trainer.events.extend(prefixes)
-    )
-    return live_rows
+    trainer.actor_rollout_wg = SimpleNamespace(execute_func_rank_zero=lambda fn, prefixes: fn(prefixes))
+    state = AuxTrainerState(("student", "teacher"), "ns", "restore/", routed_experts=True, teacher_topk=True)
+    return state, live_rows
 
 
-def test_aux_object_store_config_and_gc_watermark(monkeypatch):
-    import json
+@pytest.mark.parametrize(
+    "enable_switch,async_publish,watermark",
+    [(False, False, 3), (True, False, 2), (False, True, 2), (True, True, 1)],
+)
+def test_aux_gc_watermark(monkeypatch, enable_switch, async_publish, watermark):
+    trainer = _trainer(global_steps=4, total_training_steps=5, enable_switch=enable_switch)
+    trainer.trainer_mode = "separate_async"
+    trainer.standalone_checkpoint_manager.backend_cls.support_publish_weights = async_publish
+    trainer.standalone_checkpoint_manager._applied_global_steps = 4
+    state, rows = _record_aux_gc(monkeypatch, trainer)
+    rows["old"] = {"is_prompt": True, "status": "finished", "global_steps": 1}
+    rows["old_0"] = {"is_session": True, "status": "finished"}
+    rows["p4"] = {"is_prompt": True, "status": "pending", "global_steps": 4}
+    assert state._get_reclaim_watermark(trainer, "train") == watermark
 
-    import transfer_queue as tq
 
-    from verl.utils.aux_output import AuxOutputConfig, configure_aux_object_store
-
-    with initialize_config_module(config_module="verl.trainer.config", version_base=None):
-        config = compose(
-            config_name="ppo_trainer",
-            overrides=[
-                "actor_rollout_ref.rollout.name=vllm",
-                "distillation.nnodes=1",
-                "distillation.n_gpus_per_node=4",
-                "distillation.distillation_loss.loss_mode=forward_kl_topk",
-                "distillation.teacher_models.teacher_model.model_path=m",
-                "transfer_queue.aux_output.teacher_topk=true",
-                "+transfer_queue.aux_output.extra_config.hard_pin=${transfer_queue.backend.MooncakeStore.hard_pin}",
-            ],
-        )
-
-    # Teacher output stays inline until distillation is enabled.
-    tq_config, state = configure_aux_object_store(config)
-    assert state is None and tq_config.aux_object_store is None
-    config.distillation.enabled = True
-    monkeypatch.delattr(tq, "AuxRef", raising=False)
-    with pytest.raises(RuntimeError, match="AuxRef"):
-        configure_aux_object_store(config)
-    monkeypatch.setattr(tq, "AuxRef", object, raising=False)
-
-    # Only active teachers participate in validation and receive an object prefix.
-    opd_config = config.copy()
-    teachers = opd_config.distillation.teacher_models
-    teachers.teacher_model.inference.name = "sglang"
-    with pytest.raises(ValueError, match="inference.name='vllm'"):
-        AuxOutputConfig.from_config(opd_config).validate(opd_config)
-    for name, key in (("t1", "math/t1"), ("t2", "math_t1")):
-        teacher = config.distillation.teacher_models.teacher_model.copy()
-        teacher.key = key
-        teacher.num_replicas = 1
-        OmegaConf.update(teachers, name, teacher, force_add=True)
-    with pytest.raises(ValueError, match="Duplicate AuxOutput object_key_prefix"):
-        configure_aux_object_store(opd_config)
-
-    teachers.t2.key = "code_t2"
-    AuxOutputConfig.from_config(opd_config).validate(opd_config)
-    _, opd_state = configure_aux_object_store(opd_config)
-    assert not opd_state.routed_experts and opd_state.teacher_topk
-    assert opd_state.roots == (f"verl-opd-math_t1-{opd_state.namespace}", f"verl-opd-code_t2-{opd_state.namespace}")
-    assert "aux_output_config" not in teachers.teacher_model.inference.engine_kwargs.get("vllm", {})
-
-    # Enable student routing alongside the single teacher.
-    rollout = config.actor_rollout_ref.rollout
-    rollout.enable_rollout_routing_replay = True
-    config.transfer_queue.aux_output.routed_experts = True
-    aux_output = AuxOutputConfig.from_config(config)
-    with pytest.raises(ValueError, match="salt"):
-        aux_output.validate(config)
-    rollout.external_kv_cache_invalidation = "salt"
-    conflicting = config.copy()
-    conflicting.actor_rollout_ref.rollout.engine_kwargs.vllm = {"aux_output_config": {"max_bytes": 1024}}
-    with pytest.raises(ValueError, match="conflicts with transfer_queue.aux_output"):
-        aux_output.validate(conflicting)
-
-    aux_output.validate(config)
-    tq_config, state = configure_aux_object_store(config)
-    assert tq_config.backend == config.transfer_queue.backend
-    assert "aux_output" not in tq_config and "aux_object_store" not in config.transfer_queue
-    assert tq_config.aux_object_store.restore_key_prefix == state.restore_prefix
-    ns = rollout.prefix_cache_namespace
-    student_aux = json.loads(rollout.engine_kwargs.vllm.aux_output_config)
-    teacher_inference = config.distillation.teacher_models.teacher_model.inference
-    teacher_aux = json.loads(teacher_inference.engine_kwargs.vllm.aux_output_config)
-    assert student_aux["object_key_prefix"] == f"verl-{ns}"
-    assert teacher_aux["return_topk_logprobs"] == config.distillation.distillation_loss.topk
-    assert student_aux["object_store"] == teacher_aux["object_store"] == tq_config.aux_object_store.object_store
-    assert tq_config.aux_object_store.extra_config == {"hard_pin": True}
-    assert student_aux["object_store_extra_config"] == teacher_aux["object_store_extra_config"] == {"hard_pin": True}
-
-    trainer = _trainer(global_steps=7, total_training_steps=10)
-    del trainer._get_sampleable_count
-    trainer.streaming_dataloader = SimpleNamespace(
-        count_sampleable=SimpleNamespace(remote=trainer.sample_source.count_sampleable)
-    )
-    trainer.trainer_mode, trainer.current_mode = "separate_async", HybridEngineMode.TRAINER
-    trainer.standalone_checkpoint_manager._applied_global_steps = 6
-    trainer.aux_state = state
-    trainer.aux_state.on_load_checkpoint(6)
-
-    assert trainer._get_sampleable_count(8) == 0
-    trainer.standalone_checkpoint_manager._applied_global_steps = 7
-
-    live_rows = _record_aux_gc(monkeypatch, trainer)
-    live_rows["old_0_0"] = {"status": "success", "global_steps": 5}
-    live_rows["p8"] = {"is_prompt": True, "status": "running", "global_steps": 8}
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == [] and trainer.aux_state.resume_step == 6
-
-    # The resume step alone protects restore_prefix, even if a pre-resume step has a recorded floor.
-    trainer.aux_state.record_dispatch_floor(5, 5)
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == [] and trainer.aux_state.resume_step == 6
-
-    del live_rows["old_0_0"]
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == [f"verl-{ns}/{ns}%3Ackpt%3A"] and trainer.aux_state.resume_step is None
+def test_aux_gc_after_resume_and_shutdown(monkeypatch):
+    trainer = _trainer(global_steps=6, total_training_steps=10)
+    trainer.trainer_mode = "separate_async"
+    standalone = trainer.standalone_checkpoint_manager
+    standalone.backend_cls.support_publish_weights = True
+    state, rows = _record_aux_gc(monkeypatch, trainer)
+    state.on_load_checkpoint(6)
+    trainer.on_init_end()
+    assert standalone.update_calls == [6]
+    assert trainer.events == ["standalone_update", "hybrid_update", "standalone_wait"]
 
     trainer.events.clear()
-    del live_rows["p8"]
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == [f"verl-{ns}/{ns}%3A6/", f"verl-opd-default-{ns}/{ns}%3A6/"]
+    trainer.global_steps = 7
+    standalone._applied_global_steps = 6
+    rows["old_0_0"] = {"status": "success", "global_steps": 6}
+    rows["p7"] = {"is_prompt": True, "status": "running", "global_steps": 7}
+    state.maybe_reclaim(trainer)
+    assert trainer.events == []
+
+    # Releasing the restored rows must not move the version cursor backwards.
+    del rows["old_0_0"]
+    state.maybe_reclaim(trainer)
+    assert trainer.events == ["restore/"]
+    rows.clear()
+    state.maybe_reclaim(trainer)
+    assert trainer.events == ["restore/"]
+    standalone._applied_global_steps = 7
+    state.maybe_reclaim(trainer)
+    assert trainer.events == ["restore/", "student/ns%3A6/", "teacher/ns%3A6/"]
 
     trainer.events.clear()
-    trainer.llm_server_manager = SimpleNamespace(
-        get_all_servers=SimpleNamespace(remote=lambda: ["s0"]),
-        remove_servers=SimpleNamespace(remote=lambda servers: trainer.events.append("remove")),
-    )
+    trainer.llm_server_manager.get_all_servers = SimpleNamespace(remote=lambda: ["s0"])
+    trainer.llm_server_manager.remove_servers = SimpleNamespace(remote=lambda servers: trainer.events.append("remove"))
     trainer.teacher_model_manager = SimpleNamespace(
-        abort_replicas=lambda *, reject_request, reset_prefix_cache: trainer.events.append(
-            f"t_abort:{reject_request}:{reset_prefix_cache}"
-        ),
+        abort_replicas=lambda reject_request, reset_prefix_cache: trainer.events.append(
+            ("teacher_abort", reject_request, reset_prefix_cache)
+        )
     )
-    trainer.aux_state.cleanup(trainer)
+    state.cleanup(trainer)
     assert trainer.events == [
         "standalone_wait",
         "hybrid_wait",
         "remove",
         "standalone_abort",
         "hybrid_abort",
-        "t_abort:True:False",
-        f"verl-{ns}/{ns}%3A",
-        f"verl-opd-default-{ns}/{ns}%3A",
+        ("teacher_abort", True, False),
+        "student/ns%3A",
+        "teacher/ns%3A",
     ]
 
 
-def test_aux_dispatch_floor_is_recorded_at_train_rpc_boundaries():
-    from verl.utils.aux_output import AuxTrainerState
-
-    trainer = _trainer(global_steps=3)
-    del trainer._get_sampleable_count, trainer._wait_for_sampleable
-    trainer.aux_state = AuxTrainerState(
-        roots=("r",), namespace="ns", restore_prefix="r/ns%3Ackpt%3A", routed_experts=True, teacher_topk=False
-    )
-    trainer.current_mode = HybridEngineMode.TRAINER
-    trainer.standalone_checkpoint_manager._applied_global_steps = 2
-    seen_before_rpc: list[dict[int, int | None]] = []
-    rpc = SimpleNamespace(remote=lambda *args: seen_before_rpc.append(dict(trainer.aux_state.dispatch_floor)))
-    trainer.streaming_dataloader = SimpleNamespace(sample=rpc, wait_sampleable=rpc, count_sampleable=rpc)
-
-    trainer._sample_replay(global_steps=3, partition_id="val", batch_size=1)
-    trainer._sample_replay(global_steps=3, partition_id="train", batch_size=1)
-    trainer._wait_for_sampleable(4, 1)
-    trainer._get_sampleable_count(5)
-    assert seen_before_rpc == [{}, {3: 2}, {3: 2, 4: 2}, {3: 2, 4: 2, 5: 2}]
-
-
-@pytest.mark.parametrize(
-    "free_cache_engine,expected_flushes", [(False, ["student_flush", "teacher_flush"]), (True, ["teacher_flush"])]
-)
-def test_sync_aux_flush_before_reclaim(monkeypatch, free_cache_engine, expected_flushes):
-    from verl.utils.aux_output import AuxTrainerState
-
+@pytest.mark.parametrize("free_cache_engine", [False, True])
+def test_sync_aux_flush_before_reclaim(monkeypatch, free_cache_engine):
     trainer = object.__new__(PPOTrainerSync)
     trainer.trainer_mode = "sync"
     trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"free_cache_engine": free_cache_engine}}})
     trainer.events = []
-    trainer.checkpoint_manager = _RecordingCheckpointManager("hybrid", trainer.events)
-    trainer.checkpoint_manager._applied_global_steps = 1
-    trainer.aux_state = AuxTrainerState(
-        roots=("student", "teacher"),
-        namespace="ns",
-        restore_prefix="student/ns%3Ackpt%3A",
-        routed_experts=True,
-        teacher_topk=True,
-    )
-    _record_aux_gc(monkeypatch, trainer)
+    trainer.checkpoint_manager = SimpleNamespace(_applied_global_steps=1)
+    state, _ = _record_aux_gc(monkeypatch, trainer)
 
     def server(role):
-        return SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: trainer.events.append(f"{role}_flush")))
+        return SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: trainer.events.append(role)))
 
-    def get_targets(pool):
-        assert pool == LLMServerManager.HYBRID_POOL
-        return SimpleNamespace(server_handles=[server("student")])
-
-    trainer.llm_server_manager = SimpleNamespace(get_pool_weight_transfer_targets=SimpleNamespace(remote=get_targets))
+    targets = SimpleNamespace(server_handles=[server("student")])
+    trainer.llm_server_manager = SimpleNamespace(
+        get_pool_weight_transfer_targets=SimpleNamespace(remote=lambda pool: targets)
+    )
     trainer.teacher_model_manager = SimpleNamespace(server_handles={"default": [server("teacher")]})
-
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == [*expected_flushes, "student/ns%3A0/", "teacher/ns%3A0/"]
+    state.maybe_reclaim(trainer)
+    flushed = ["teacher"] if free_cache_engine else ["student", "teacher"]
+    assert trainer.events == [*flushed, "student/ns%3A0/", "teacher/ns%3A0/"]
     trainer.events.clear()
-    trainer.aux_state.maybe_reclaim(trainer)
+    state.maybe_reclaim(trainer)
     assert trainer.events == []

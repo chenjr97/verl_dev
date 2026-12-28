@@ -100,6 +100,8 @@ async def test_async_client_always_retries_aborted_even_with_legacy_partial_roll
         TokenOutput(token_ids=[101], stop_reason="abort", extra_fields={"global_steps": 7}),
         TokenOutput(token_ids=[102], stop_reason="completed", extra_fields={"global_steps": 8}),
     ]
+    segments[1].aux_objects = [("v7/aa", 0, 1), ("v7/tail-1", 1, 2)]
+    segments[2].aux_objects = [("v8/bb", 0, 3)]
     prompts_seen = _install_segments(monkeypatch, segments)
     client = FullyAsyncLLMServerClient(
         config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False)),
@@ -112,6 +114,8 @@ async def test_async_client_always_retries_aborted_even_with_legacy_partial_roll
     assert output.token_ids == [101, 102] and output.stop_reason == "completed"
     assert output.extra_fields["min_global_steps"] == 7
     assert output.extra_fields["max_global_steps"] == 8
+    assert output.routed_experts is None
+    assert output.aux_objects == [("v7/aa", 0, 1), ("v7/tail-1", 1, 2), ("v8/bb", 2, 3)]
 
 
 @pytest.mark.asyncio
@@ -164,23 +168,6 @@ async def test_resume_appends_only_newly_generated_routing(monkeypatch, backend)
     # First attempt contributes all 5 of its rows; later attempts only their generated tail.
     assert _markers(output.routed_experts) == [10, 11, 12, 13, 14, 25, 36, 37]
     assert output.routed_experts.shape == (8, LAYERS, TOPK)
-
-
-@pytest.mark.asyncio
-async def test_resume_keeps_external_routes_across_weight_versions(monkeypatch):
-    first = [("v1/aa", 0, 3), ("v1/tail-1", 3, 5)]
-    segments = [
-        TokenOutput(token_ids=[101, 102], aux_objects=first, stop_reason="aborted"),
-        TokenOutput(token_ids=[103], aux_objects=[("v2/bb", 0, 6)], stop_reason="aborted"),
-        TokenOutput(token_ids=[104, 105], aux_objects=[("v2/cc", 0, 8)], stop_reason="completed"),
-    ]
-    prompts_seen = _install_segments(monkeypatch, segments)
-    output = await _client().generate(request_id="req-0", prompt_ids=[1, 2, 3], sampling_params={})
-
-    assert prompts_seen == [[1, 2, 3], [1, 2, 3, 101, 102], [1, 2, 3, 101, 102, 103]]
-    assert output.token_ids == [101, 102, 103, 104, 105]
-    assert output.routed_experts is None
-    assert output.aux_objects == [*first, ("v2/bb", 5, 6), ("v2/cc", 6, 8)]
 
 
 @pytest.mark.asyncio

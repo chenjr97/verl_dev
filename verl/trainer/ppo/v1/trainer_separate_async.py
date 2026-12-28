@@ -253,10 +253,11 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         return LLMServerManager.build_client(self.llm_server_manager, self.config, client_cls=FullyAsyncLLMServerClient)
 
     def on_init_end(self):
-        # update weights after loading checkpoint
         self.standalone_checkpoint_manager.update_weights(self.global_steps)
         if self._enable_hybrid_replicas:
             self.checkpoint_manager.update_weights(self.global_steps)
+        # Fresh and reissued prompts must start with the initial or restored weights installed.
+        self.standalone_checkpoint_manager.wait_for_weight_update()
 
     def on_train_end(self):
         self.standalone_checkpoint_manager.wait_for_weight_update()
@@ -268,21 +269,14 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         self.standalone_checkpoint_manager.wait_for_weight_update()
 
     def _aux_engine_version(self) -> int | None:
-        standalone_version = self.standalone_checkpoint_manager._applied_global_steps
-        if standalone_version is None:
-            return None
-        if (
-            self._enable_hybrid_replicas
-            and self.checkpoint_manager is not None
-            and self.current_mode == HybridEngineMode.ROLLOUT
-        ):
-            hybrid_version = self.checkpoint_manager._applied_global_steps
-            return None if hybrid_version is None else min(standalone_version, hybrid_version)
-        return standalone_version
+        # Hybrid replicas install the current weights synchronously before resuming generation.
+        return self.standalone_checkpoint_manager._applied_global_steps
 
     def _get_sampleable_count(self, global_steps: int) -> int:
-        self._record_aux_dispatch(global_steps)
         return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
+
+    def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:
+        return ray.get(self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count))
 
     def on_step_begin(self):
         self._step_sample_wait_seconds = 0.0
