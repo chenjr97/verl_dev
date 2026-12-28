@@ -16,8 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import ray
 
@@ -26,29 +25,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
-
-
-def aux_watermark(
-    items: Mapping[str, Any],
-    engine_version: int | None,
-    dispatch_floor: Mapping[int, int | None],
-) -> int | None:
-    """Compute the lowest weight version still protected by live engines, in-flight prompts, or alive trajectories."""
-    if engine_version is None:
-        return None
-    from verl.trainer.ppo.v1 import tq_schema
-
-    watermark = engine_version
-    for tag in items.values():
-        if tq_schema.is_session_tag(tag):
-            continue
-        if tq_schema.is_prompt_tag(tag) and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES:
-            continue
-        floor = dispatch_floor.get(tag.get("global_steps"))
-        if floor is None:
-            return None
-        watermark = min(watermark, floor)
-    return watermark
 
 
 def reclaim_aux_prefixes(prefixes: list[str]) -> None:
@@ -84,14 +60,20 @@ class AuxTrainerState:
         self.teacher_topk = teacher_topk
         self.dispatch_floor: dict[int, int | None] = {}
         self.last_cleaned_version: int = -1
-        self.pending_restore_gc: bool = False
+        # Rows restored from this step's checkpoint reference objects under restore_prefix.
+        self.resume_step: int | None = None
 
     def record_dispatch_floor(self, step: int, engine_version: int | None) -> None:
+        """Record the engine version before the streaming dataloader may stamp prompts with ``step``.
+
+        Every train RPC passing ``step`` to the dataloader must call this first, so the floor never exceeds
+        the version of any object a ``step`` row references. Only the first record of a step counts.
+        """
         self.dispatch_floor.setdefault(step, engine_version)
 
     def on_load_checkpoint(self, global_steps: int) -> None:
         self.last_cleaned_version = global_steps - 1
-        self.pending_restore_gc = True
+        self.resume_step = global_steps
 
     def _flush_sync_writers(self, trainer: PPOTrainer) -> None:
         if trainer.trainer_mode != "sync":
@@ -120,19 +102,27 @@ class AuxTrainerState:
             return
         import transfer_queue as tq
 
-        items = (tq.kv_list(partition_id) or {}).get(partition_id, {})
-        watermark = aux_watermark(items, engine_version, self.dispatch_floor)
-        if watermark is None:
+        from verl.trainer.ppo.v1 import tq_schema
+
+        # Steps of alive trajectories and in-flight prompts, i.e. every row that may still reference aux objects.
+        live_steps = [
+            tag.get("global_steps")
+            for tag in (tq.kv_list(partition_id) or {}).get(partition_id, {}).values()
+            if not tq_schema.is_session_tag(tag)
+            and not (tq_schema.is_prompt_tag(tag) and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES)
+        ]
+        floors = [self.dispatch_floor.get(step) for step in live_steps]
+        if None in floors:
             return
+        watermark = min([engine_version, *floors])
+        reclaim_restore = self.resume_step is not None and all(step > self.resume_step for step in live_steps)
         next_clean_version = self.last_cleaned_version + 1
-        if not self.pending_restore_gc and watermark <= next_clean_version:
+        if not reclaim_restore and watermark <= next_clean_version:
             return
 
         from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
 
-        prefixes: list[str] = []
-        if self.pending_restore_gc:
-            prefixes.append(self.restore_prefix)
+        prefixes = [self.restore_prefix] if reclaim_restore else []
         if watermark > next_clean_version:
             prefixes.extend(
                 aux_salt_prefix(root, f"{self.namespace}:{version}")
@@ -141,7 +131,8 @@ class AuxTrainerState:
             )
         self._flush_sync_writers(trainer)
         trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, prefixes)
-        self.pending_restore_gc = False
+        if reclaim_restore:
+            self.resume_step = None
         if watermark > next_clean_version:
             self.last_cleaned_version = watermark - 1
 
@@ -152,7 +143,11 @@ class AuxTrainerState:
         from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
 
         run_prefixes = [aux_salt_prefix(root, f"{self.namespace}:").removesuffix("/") for root in self.roots]
-        checkpoint_managers = trainer._aux_checkpoint_managers()
+        checkpoint_managers = [
+            manager
+            for manager in (getattr(trainer, "standalone_checkpoint_manager", None), trainer.checkpoint_manager)
+            if manager is not None
+        ]
         try:
             for manager in checkpoint_managers:
                 manager.wait_for_weight_update()

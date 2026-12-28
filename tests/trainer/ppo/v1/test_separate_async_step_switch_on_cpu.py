@@ -1197,11 +1197,24 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
     assert trainer.current_mode == HybridEngineMode.TRAINER
 
 
+def _record_aux_gc(monkeypatch, trainer):
+    import sys
+    from urllib.parse import quote
+
+    import transfer_queue as tq
+
+    store = SimpleNamespace(aux_salt_prefix=lambda root, salt: f"{root}/{quote(salt, safe='')}/")
+    monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", store)
+    live_rows = {}
+    monkeypatch.setattr(tq, "kv_list", lambda partition_id: {partition_id: live_rows})
+    trainer.actor_rollout_wg = SimpleNamespace(
+        execute_func_rank_zero=lambda fn, prefixes: trainer.events.extend(prefixes)
+    )
+    return live_rows
+
+
 def test_aux_object_store_config_and_gc_watermark(monkeypatch):
     import json
-    import sys
-    import types
-    from urllib.parse import quote
 
     import transfer_queue as tq
 
@@ -1288,67 +1301,40 @@ def test_aux_object_store_config_and_gc_watermark(monkeypatch):
     trainer.standalone_checkpoint_manager._applied_global_steps = 6
     trainer.aux_state = state
     trainer.aux_state.on_load_checkpoint(6)
-    trainer.aux_state.dispatch_floor = {7: 6}
 
     assert trainer._get_sampleable_count(8) == 0
     trainer.standalone_checkpoint_manager._applied_global_steps = 7
 
-    fake_mod = types.ModuleType("vllm.distributed.aux_output_connector.object_store")
-    fake_mod.aux_salt_prefix = lambda root, salt: f"{root}/{quote(salt, safe='')}/"
-    for mod_name in ("vllm", "vllm.distributed", "vllm.distributed.aux_output_connector"):
-        monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
-    monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", fake_mod)
-    trainer.actor_rollout_wg = SimpleNamespace(
-        execute_func_rank_zero=lambda fn, prefixes: trainer.events.extend(prefixes)
-    )
-
-    p8 = {"is_prompt": True, "status": "running", "global_steps": 8}
-    monkeypatch.setattr(
-        tq, "kv_list", lambda _pid=None: {"train": {"old_0_0": {"status": "success", "global_steps": 5}, "p8": p8}}
-    )
+    live_rows = _record_aux_gc(monkeypatch, trainer)
+    live_rows["old_0_0"] = {"status": "success", "global_steps": 5}
+    live_rows["p8"] = {"is_prompt": True, "status": "running", "global_steps": 8}
     trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == [] and trainer.aux_state.pending_restore_gc
+    assert trainer.events == [] and trainer.aux_state.resume_step == 6
 
-    monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {"p8": p8}})
+    # The resume step alone protects restore_prefix, even if a pre-resume step has a recorded floor.
+    trainer.aux_state.record_dispatch_floor(5, 5)
     trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == [f"verl-{ns}/{ns}%3Ackpt%3A"] and not trainer.aux_state.pending_restore_gc
+    assert trainer.events == [] and trainer.aux_state.resume_step == 6
+
+    del live_rows["old_0_0"]
+    trainer.aux_state.maybe_reclaim(trainer)
+    assert trainer.events == [f"verl-{ns}/{ns}%3Ackpt%3A"] and trainer.aux_state.resume_step is None
 
     trainer.events.clear()
-    monkeypatch.setattr(tq, "kv_list", lambda _pid=None: {"train": {}})
+    del live_rows["p8"]
     trainer.aux_state.maybe_reclaim(trainer)
     assert trainer.events == [f"verl-{ns}/{ns}%3A6/", f"verl-opd-default-{ns}/{ns}%3A6/"]
 
     trainer.events.clear()
-    student_srv = SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: trainer.events.append("s_flush")))
-    teacher_srv = SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: trainer.events.append("t_flush")))
-    trainer.trainer_mode = "sync"
-    trainer.config.actor_rollout_ref.rollout.free_cache_engine = False
-    trainer._aux_engine_version = lambda: 8
     trainer.llm_server_manager = SimpleNamespace(
-        get_pool_weight_transfer_targets=SimpleNamespace(
-            remote=lambda pool: SimpleNamespace(server_handles=[student_srv] if pool == "hybrid" else [])
-        ),
         get_all_servers=SimpleNamespace(remote=lambda: ["s0"]),
         remove_servers=SimpleNamespace(remote=lambda servers: trainer.events.append("remove")),
     )
     trainer.teacher_model_manager = SimpleNamespace(
-        server_handles={"default": [teacher_srv]},
         abort_replicas=lambda *, reject_request, reset_prefix_cache: trainer.events.append(
             f"t_abort:{reject_request}:{reset_prefix_cache}"
         ),
     )
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == ["s_flush", "t_flush", f"verl-{ns}/{ns}%3A7/", f"verl-opd-default-{ns}/{ns}%3A7/"]
-    trainer.events.clear()
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == []
-
-    trainer.config.actor_rollout_ref.rollout.free_cache_engine = True
-    trainer._aux_engine_version = lambda: 9
-    trainer.aux_state.maybe_reclaim(trainer)
-    assert trainer.events == ["t_flush", f"verl-{ns}/{ns}%3A8/", f"verl-opd-default-{ns}/{ns}%3A8/"]
-
-    trainer.events.clear()
     trainer.aux_state.cleanup(trainer)
     assert trainer.events == [
         "standalone_wait",
@@ -1360,3 +1346,62 @@ def test_aux_object_store_config_and_gc_watermark(monkeypatch):
         f"verl-{ns}/{ns}%3A",
         f"verl-opd-default-{ns}/{ns}%3A",
     ]
+
+
+def test_aux_dispatch_floor_is_recorded_at_train_rpc_boundaries():
+    from verl.utils.aux_output import AuxTrainerState
+
+    trainer = _trainer(global_steps=3)
+    del trainer._get_sampleable_count, trainer._wait_for_sampleable
+    trainer.aux_state = AuxTrainerState(
+        roots=("r",), namespace="ns", restore_prefix="r/ns%3Ackpt%3A", routed_experts=True, teacher_topk=False
+    )
+    trainer.current_mode = HybridEngineMode.TRAINER
+    trainer.standalone_checkpoint_manager._applied_global_steps = 2
+    seen_before_rpc: list[dict[int, int | None]] = []
+    rpc = SimpleNamespace(remote=lambda *args: seen_before_rpc.append(dict(trainer.aux_state.dispatch_floor)))
+    trainer.streaming_dataloader = SimpleNamespace(sample=rpc, wait_sampleable=rpc, count_sampleable=rpc)
+
+    trainer._sample_replay(global_steps=3, partition_id="val", batch_size=1)
+    trainer._sample_replay(global_steps=3, partition_id="train", batch_size=1)
+    trainer._wait_for_sampleable(4, 1)
+    trainer._get_sampleable_count(5)
+    assert seen_before_rpc == [{}, {3: 2}, {3: 2, 4: 2}, {3: 2, 4: 2, 5: 2}]
+
+
+@pytest.mark.parametrize(
+    "free_cache_engine,expected_flushes", [(False, ["student_flush", "teacher_flush"]), (True, ["teacher_flush"])]
+)
+def test_sync_aux_flush_before_reclaim(monkeypatch, free_cache_engine, expected_flushes):
+    from verl.utils.aux_output import AuxTrainerState
+
+    trainer = object.__new__(PPOTrainerSync)
+    trainer.trainer_mode = "sync"
+    trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"free_cache_engine": free_cache_engine}}})
+    trainer.events = []
+    trainer.checkpoint_manager = _RecordingCheckpointManager("hybrid", trainer.events)
+    trainer.checkpoint_manager._applied_global_steps = 1
+    trainer.aux_state = AuxTrainerState(
+        roots=("student", "teacher"),
+        namespace="ns",
+        restore_prefix="student/ns%3Ackpt%3A",
+        routed_experts=True,
+        teacher_topk=True,
+    )
+    _record_aux_gc(monkeypatch, trainer)
+
+    def server(role):
+        return SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: trainer.events.append(f"{role}_flush")))
+
+    def get_targets(pool):
+        assert pool == LLMServerManager.HYBRID_POOL
+        return SimpleNamespace(server_handles=[server("student")])
+
+    trainer.llm_server_manager = SimpleNamespace(get_pool_weight_transfer_targets=SimpleNamespace(remote=get_targets))
+    trainer.teacher_model_manager = SimpleNamespace(server_handles={"default": [server("teacher")]})
+
+    trainer.aux_state.maybe_reclaim(trainer)
+    assert trainer.events == [*expected_flushes, "student/ns%3A0/", "teacher/ns%3A0/"]
+    trainer.events.clear()
+    trainer.aux_state.maybe_reclaim(trainer)
+    assert trainer.events == []

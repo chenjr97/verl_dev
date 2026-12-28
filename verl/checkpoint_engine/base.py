@@ -743,8 +743,8 @@ class CheckpointEngineManager:
         # No global_steps check here: the only caller without one wakes replicas back up on unchanged
         # weights, so the current salt still matches what the external KV store holds.
         if self.backend == "naive":
-            results = await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
-            if results and global_steps is not None:
+            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+            if global_steps is not None:
                 self._applied_global_steps = global_steps
             return {}
 

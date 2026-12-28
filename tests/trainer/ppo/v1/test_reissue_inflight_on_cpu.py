@@ -387,42 +387,41 @@ def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(
         assert remapped_extra["input_ids"][0].tolist() == [2, 1, 9]
         assert remapped_extra["extra_score"][0].tolist() == [1.5]
         assert int(remapped_extra["session_id"][0]) == 3
+    finally:
+        _clear_partition(partition_id)
 
-        if hasattr(tq, "AuxRef"):
-            from transfer_queue.aux_output import AUX_SLOT, AuxClientState
 
-            from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_padding_samples
+@pytest.mark.skipif(not hasattr(tq, "AuxRef"), reason="Requires TransferQueue with AuxRef support")
+def test_reissue_preserves_aux_refs_through_padding(tq_init, partition_id, monkeypatch):
+    from transfer_queue.aux_output import AUX_SLOT, AuxClientState
 
-            _clear_partition(partition_id)
-            client = tq.get_client()
-            monkeypatch.setattr(
-                client, "_aux", AuxClientState.from_config({"object_store": "unused.Store"}, client.client_id)
-            )
-            aux_uid = _uid()
-            _submit_prompt(partition_id, aux_uid, "running", global_steps=4)
-            ref = tq.AuxRef.from_spans([("d/" + "aa" * 32, 0, 3)], seq_len=3)
-            tq.kv_put(
-                key=f"{aux_uid}_0_0",
-                partition_id=partition_id,
-                fields={"input_ids": torch.tensor([1, 2, 3]), "session_id": 0, AUX_SLOT: ref},
-                tag={"global_steps": 4, "seq_len": 3, "session_id": 0},
-            )
-            tq.kv_put(
-                key=f"{aux_uid}_0",
-                partition_id=partition_id,
-                tag={"is_session": True, "status": "finished", "session_id": 0},
-            )
-            assert stub._reissue_inflight_prompts(partition_id) == 1
-            remapped_key = f"{aux_uid}_3_0"
-            assert AUX_SLOT in tq.kv_exists([remapped_key], partition_id, resolve_aux=False)[remapped_key]
-            assert (
-                tq.kv_batch_get(keys=[remapped_key], partition_id=partition_id, resolve_aux=False)[AUX_SLOT][0] == ref
-            )
-            padded = append_padding_samples(
-                tq.KVBatchMeta(keys=[remapped_key], tags=[{"seq_len": 3}], partition_id=partition_id), 1, 2
-            )
-            pad_ref = tq.kv_batch_get(keys=[padded.keys[1]], partition_id=partition_id, resolve_aux=False)[AUX_SLOT][0]
-            assert pad_ref.is_empty and pad_ref.seq_len == SYNTHETIC_PADDING_SEQ_LEN
+    from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_padding_samples
+
+    client = tq.get_client()
+    monkeypatch.setattr(client, "_aux", AuxClientState.from_config({"object_store": "unused.Store"}, client.client_id))
+    stub = _make_dataloader_stub(global_steps=5)
+    stub.default_rollout_n = 4
+    uid = _uid()
+    ref = tq.AuxRef.from_spans([("d/" + "aa" * 32, 0, 3)], seq_len=3)
+    try:
+        _submit_prompt(partition_id, uid, "running", global_steps=4)
+        key = _add_trajectory(partition_id, uid, session_id=0, global_steps=4)
+        tq.kv_put(key=key, partition_id=partition_id, fields={"session_id": 0, AUX_SLOT: ref}, tag={"session_id": 0})
+        tq.kv_put(
+            key=f"{uid}_0",
+            partition_id=partition_id,
+            tag={"is_session": True, "status": "finished", "session_id": 0},
+        )
+
+        assert stub._reissue_inflight_prompts(partition_id) == 1
+        remapped_key = f"{uid}_3_0"
+        assert AUX_SLOT in tq.kv_exists([remapped_key], partition_id, resolve_aux=False)[remapped_key]
+        batch = tq.KVBatchMeta(keys=[remapped_key], tags=[{"seq_len": 3}], partition_id=partition_id)
+        padded = append_padding_samples(batch, pad_size=1, eos_token_id=2)
+        refs = tq.kv_batch_get(keys=padded.keys, partition_id=partition_id, select_fields=[AUX_SLOT], resolve_aux=False)
+        assert refs[AUX_SLOT][0] == ref
+        pad_ref = refs[AUX_SLOT][1]
+        assert pad_ref.is_empty and pad_ref.seq_len == SYNTHETIC_PADDING_SEQ_LEN
     finally:
         _clear_partition(partition_id)
 

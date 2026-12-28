@@ -155,11 +155,10 @@ def construct_minimal_padding_template(
         template_sample["routed_experts"] = routed_experts
     else:
         template_sample.pop("routed_experts", None)
-    aux_ref_cls = getattr(tq, "AuxRef", None)
-    if isinstance(aux_ref_cls, type):
+    if hasattr(tq, "AuxRef"):
         for key, value in list(template_sample.items()):
             unwrapped_value = unwrap_non_tensor_data(value)
-            if isinstance(unwrapped_value, aux_ref_cls):
+            if isinstance(unwrapped_value, tq.AuxRef):
                 template_sample[key] = unwrapped_value.zero_like(sequence_length)
 
     # Padding flag is deployed to protect metrics calculation (e.g. response length, score, reward).

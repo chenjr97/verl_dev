@@ -180,8 +180,10 @@ class PPOTrainer(ABC):
     def _aux_engine_version(self) -> int | None:
         return self.checkpoint_manager._applied_global_steps if self.checkpoint_manager is not None else None
 
-    def _aux_checkpoint_managers(self) -> list:
-        return [self.checkpoint_manager] if self.checkpoint_manager is not None else []
+    def _record_aux_dispatch(self, global_steps: int) -> None:
+        """Call before every train RPC that passes ``global_steps`` to the streaming dataloader."""
+        if self.aux_state is not None:
+            self.aux_state.record_dispatch_floor(global_steps, self._aux_engine_version())
 
     def _resolve_filter_groups_metric(self) -> str | None:
         """Resolve DAPO's group metric and verify that rollout computes it before sampling."""
@@ -508,7 +510,14 @@ class PPOTrainer(ABC):
         batch_size: int,
         prompts: TensorDict | None = None,
     ):
+        # Aux GC only tracks train rows; a val record could mask rows restored for the current step.
+        if partition_id == "train":
+            self._record_aux_dispatch(global_steps)
         return ray.get(self.streaming_dataloader.sample.remote(global_steps, batch_size, partition_id, prompts))
+
+    def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:
+        self._record_aux_dispatch(global_steps)
+        return ray.get(self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count))
 
     def fit(self, streaming_dataloader):
         """Fit the trainer with the rollout data actor.
@@ -561,8 +570,7 @@ class PPOTrainer(ABC):
         # we start from step 1
         self.global_steps += 1
         SkipManager.set_step(self.global_steps)
-        if self.aux_state is not None:
-            self.aux_state.record_dispatch_floor(self.global_steps, self._aux_engine_version())
+        self._record_aux_dispatch(self.global_steps)
         resume_metrics = ray.get(
             self.streaming_dataloader.load_checkpoint.remote(
                 self._resume_checkpoint_dir,
@@ -594,8 +602,6 @@ class PPOTrainer(ABC):
 
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
-                if self.aux_state is not None:
-                    self.aux_state.record_dispatch_floor(self.global_steps, self._aux_engine_version())
                 self.on_step_begin()
 
                 self._start_profiling()
@@ -1602,9 +1608,7 @@ class PPOTrainer(ABC):
     def prepare_step(self) -> dict:
         if self.config.data.get("custom_dataloader") is not None and self.trainer_mode != "sync":
             # Ensure EOF/refill cannot interrupt a parameter-sync cycle after weights have changed.
-            return ray.get(
-                self.streaming_dataloader.wait_sampleable.remote(self.global_steps, self.config.data.train_batch_size)
-            )
+            return self._wait_for_sampleable(self.global_steps, self.config.data.train_batch_size)
         return {}
 
     def _compute_reward_colocate(self, batch: KVBatchMeta, metrics: dict | None = None) -> KVBatchMeta:
